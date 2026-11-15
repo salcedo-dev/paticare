@@ -29,6 +29,9 @@ def setUpModule():
     _tmp = tempfile.TemporaryDirectory(ignore_cleanup_errors=True)
     db.DB = f"{_tmp.name}/main.db"
     db.PERSONAS_JSON = f"{_tmp.name}/no_existe.json"
+    import operacion
+    operacion.CARPETA = f"{_tmp.name}/datos"  # que las pruebas no dejen copias en la carpeta real
+    operacion.RUTA_MARCA = f"{_tmp.name}/datos/pati_corriendo.txt"
     main = importlib.import_module("main")  # crea los clientes pero NO conecta
 
 
@@ -533,6 +536,34 @@ class TestReportesPeriodicos(Base):
         with mock.patch.dict(NEG, {"horas_reporte": []}), mock.patch.object(main, "BackgroundScheduler", return_value=falso),                 mock.patch.object(main, "_scheduler", None), mock.patch.object(db, "resumen_enviado_hoy", return_value=True):
             main.arrancar_scheduler()
         self.assertNotIn("reporte_estado_job", trabajos)
+
+
+class TestAvisosPendientes(Base):
+    def test_se_envia_por_la_central_y_no_se_repite(self):
+        db.encolar_aviso("51900000003", "Hola Mafer")
+        with mock.patch.object(main, "enviar") as enviar:
+            main.avisos_job()
+            main.avisos_job()
+        enviar.assert_called_once()
+        self.assertIs(enviar.call_args[0][0], main.central)
+        self.assertEqual(enviar.call_args[0][1].User, "51900000003")
+        self.assertEqual(enviar.call_args[0][2], "Hola Mafer")
+        self.assertEqual(db.avisos_pendientes(), [])
+
+    def test_si_falla_el_envio_se_reintenta_despues(self):
+        db.encolar_aviso("51900000003", "Hola")
+        with mock.patch.object(main, "enviar", side_effect=RuntimeError("sin red")):
+            main.avisos_job()  # no debe lanzar
+        self.assertEqual(len(db.avisos_pendientes()), 1)
+
+    def test_el_scheduler_lo_programa_cada_minuto(self):
+        trabajos = []
+        falso = mock.Mock()
+        falso.add_job.side_effect = lambda f, *a, **k: trabajos.append((f.__name__, a, k))
+        with mock.patch.object(main, "BackgroundScheduler", return_value=falso), \
+                mock.patch.object(main, "_scheduler", None), mock.patch.object(db, "resumen_enviado_hoy", return_value=True):
+            main.arrancar_scheduler()
+        self.assertIn(("avisos_job", ("interval",)), [(n, a) for n, a, _ in trabajos])
 
 
 class TestSeguimientoAutomatico(Base):

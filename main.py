@@ -28,8 +28,12 @@ from neonize.utils.enum import ChatPresence, ChatPresenceMedia
 from zoneinfo import ZoneInfo
 
 import db
+import ia
 import logica
 import negocio
+import operacion
+
+_hubo_caida = False  # lo fija el arranque (__main__); True si la vez anterior Pati se cerró sin avisar
 
 db.init()
 db.cargar_personas()  # lee personas.json; no borra clientes agregados a mano
@@ -251,6 +255,45 @@ def enviar_citas_job():
                 print(f"[ERROR cita recordatorio id={cita['id']}] {e}")
 
 
+def avisar_duenos(texto):
+    """Aviso de Pati al/los dueño(s) por la línea central. Nunca rompe el programa."""
+    for dueno in db.duenos():
+        try:
+            enviar(central, build_jid(dueno["telefono"]), texto)
+        except Exception as e:
+            print(f"[ERROR aviso al dueño] {type(e).__name__}: {e}")
+
+
+def avisos_job():
+    """Cada minuto: envía por la línea central los avisos que dejó el centro operacional (db.encolar_aviso)."""
+    for aviso in db.avisos_pendientes():
+        try:
+            enviar(central, build_jid(aviso["telefono"]), aviso["texto"])
+            db.marcar_aviso_enviado(aviso["id"])
+            print(f"[AVISO] Enviado a {aviso['telefono']}")
+        except Exception as e:
+            print(f"[ERROR aviso id={aviso['id']}] {type(e).__name__}: {e}")
+
+
+def copia_job():
+    """Copia diaria de la base (últimas 7). Si falla, lo dice en pati.log."""
+    ruta = operacion.copia_diaria(db.DB)
+    if ruta:
+        print(f"[COPIA] {os.path.basename(ruta)}")
+
+
+_cupo_avisado = set()
+
+
+def vigilancia_job():
+    """Cada 10 min: avisa una vez al día al dueño si Gemini pasó el 80 % de su cupo."""
+    try:
+        for aviso in operacion.modelos_al_80(ia._leer_uso(), ia.LIMITE_RPD, ia.LIMITE_RPD_OTROS, _cupo_avisado):
+            avisar_duenos("⚠️ " + aviso)
+    except Exception as e:
+        print(f"[ERROR vigilancia] {type(e).__name__}: {e}")
+
+
 _scheduler = None
 
 
@@ -271,7 +314,15 @@ def arrancar_scheduler():
     for hora in negocio.config()["horas_reporte"]:  # reportes periódicos del estado de las tareas
         hh, mm = (int(x) for x in hora.split(":"))
         scheduler.add_job(reporte_estado_job, "cron", hour=hh, minute=mm, id=f"reporte_{hh:02d}{mm:02d}")
+    scheduler.add_job(avisos_job, "interval", minutes=1, id="avisos", max_instances=1)
+    scheduler.add_job(copia_job, "cron", hour=3, minute=0, id="copia")
+    scheduler.add_job(vigilancia_job, "interval", minutes=10, id="vigilancia", max_instances=1)
     scheduler.start()
+
+    if not operacion.hay_copia_de_hoy():
+        copia_job()
+    if _hubo_caida:
+        avisar_duenos("⚠️ Pati se había cerrado sin avisar y ya volvió a encenderse. Si hay algo que no te llegó, revísalo.")
 
     if datetime.now(LIMA).hour >= 19 and not db.resumen_enviado_hoy():
         print("[ARRANQUE] Resumen del día no enviado, enviando ahora...")
@@ -485,6 +536,8 @@ for _linea, _cliente in LINEAS.items():
     registrar_eventos(_linea, _cliente)
 
 if __name__ == "__main__":
+    operacion.activar_log()  # los errores también quedan en pati.log
+    _hubo_caida = operacion.marcar_inicio()
     print("Líneas:", ", ".join(LINEAS), "| Ctrl+C para salir.")
     for _linea, _cliente in LINEAS.items():
         threading.Thread(target=_cliente.connect, daemon=True, name=_linea).start()
@@ -493,6 +546,7 @@ if __name__ == "__main__":
             time.sleep(1)
     except KeyboardInterrupt:
         print("Cerrando...")
+        operacion.marcar_cierre()
         for _cliente in LINEAS.values():
             try:
                 _cliente.stop()

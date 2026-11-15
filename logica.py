@@ -1819,7 +1819,7 @@ def _pasar_al_dueno(salida, persona, texto, t, estado):
         return
     db.set_estado(persona["id"], {**estado, "reenvios": recientes + [ahora_n.isoformat()]})
     _notificar_duenos(salida, f"💬 *{persona['nombre']}* te escribió:\n«{texto.strip()[:500]}»")
-    _decir(salida, persona, f"Se lo pasé a {duenos[0]['nombre']} 👍")
+    _decir(salida, persona, "Se lo pasé a " + " y ".join(d["nombre"] for d in duenos) + " 👍")
 
 
 def flujo_trabajador(salida, persona, texto):

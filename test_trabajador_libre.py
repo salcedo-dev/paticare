@@ -83,3 +83,45 @@ class TestMensajesLibresDelTrabajador(Base):
         self.dice(self.mafer, "ayuda")
         self.assertIn("se lo paso al dueño", self.ultima)
         self.assertLessEqual(len(self.ultima.splitlines()), 4)
+
+
+class TestVariosDuenos(Base):
+    def setUp(self):
+        super().setUp()
+        with db.conn() as c:
+            c.execute("INSERT INTO personas(telefono, nombre, rol) VALUES('51900000077','Doctor','maestro')")
+        self.doctor = db.persona_por_id("51900000077")
+
+    def test_los_dos_duenos_reciben_lo_que_escribe_un_trabajador(self):
+        self.dice(self.mafer, "necesito salir temprano")
+        self.assertIn("necesito salir temprano", self.avisos_a(DUENO)[0])
+        self.assertIn("necesito salir temprano", self.avisos_a("51900000077")[0])
+        self.assertEqual(self.ultima, "Se lo pasé a Andrés y Doctor 👍")
+
+    def test_el_segundo_dueno_puede_usar_los_comandos(self):
+        self.tarea(self.mafer, "Limpiar")
+        self.dice(self.doctor, ".estado")
+        self.assertIn("Mafer: Limpiar", self.ultima)
+        self.dice(self.doctor, ".tarea mafer: barrer")
+        self.dice(self.doctor, "sí")
+        self.assertIn("Barrer", self.avisos_a(MAFER)[0])
+
+    def test_los_avisos_al_completar_llegan_a_los_dos(self):
+        a = self.tarea(self.mafer, "Limpiar")
+        self.dice(self.mafer, "listo")
+        self.assertTrue(self.avisos_a(DUENO))
+        self.assertTrue(self.avisos_a("51900000077"))
+
+    def test_un_dueno_no_recibe_encuestas_ni_tareas_como_trabajador(self):
+        self.dice(self.doctor, ".encuesta ¿Vienen mañana?")
+        self.dice(self.doctor, "sí")
+        destinos = {t for t, _, _ in self.s.encuestas}
+        self.assertNotIn("51900000077", destinos)
+        self.assertNotIn(DUENO, destinos)
+
+    def test_cada_dueno_tiene_su_propio_estado_de_confirmacion(self):
+        self.dice(self.doctor, ".tarea mafer: barrer")
+        self.dice(self.dueno, "sí")  # el "sí" de Andrés no confirma lo del Doctor
+        self.assertEqual(self.s.enviados, [])
+        self.dice(self.doctor, "sí")
+        self.assertTrue(self.avisos_a(MAFER))

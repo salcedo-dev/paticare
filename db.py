@@ -143,6 +143,14 @@ def init():
                 id TEXT PRIMARY KEY,
                 creado_en TEXT NOT NULL DEFAULT (datetime('now','localtime'))
             );
+            -- Avisos de Pati a una persona, puestos desde fuera (p. ej. el centro operacional): el programa los envía solo
+            CREATE TABLE IF NOT EXISTS avisos_pendientes(
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                telefono TEXT NOT NULL,
+                texto TEXT NOT NULL,
+                creado_en TEXT NOT NULL DEFAULT (datetime('now','localtime')),
+                enviado INTEGER NOT NULL DEFAULT 0
+            );
             """
         )
         # Migraciones para bases creadas antes de estas columnas
@@ -772,6 +780,22 @@ def recordatorios_pendientes():
 def marcar_recordatorio_enviado(rid):
     with conn() as c:
         c.execute("UPDATE recordatorios SET enviado=1 WHERE id=?", (rid,))
+
+
+def encolar_aviso(telefono, texto):
+    """Deja un aviso para que Pati lo envíe por la línea central en el próximo minuto (el programa debe estar encendido)."""
+    with conn() as c:
+        return c.execute("INSERT INTO avisos_pendientes(telefono, texto) VALUES(?,?)", (telefono, texto)).lastrowid
+
+
+def avisos_pendientes():
+    with conn() as c:
+        return c.execute("SELECT * FROM avisos_pendientes WHERE enviado=0 ORDER BY id").fetchall()
+
+
+def marcar_aviso_enviado(aviso_id):
+    with conn() as c:
+        c.execute("UPDATE avisos_pendientes SET enviado=1 WHERE id=?", (aviso_id,))
 
 
 def crear_cita(cliente_nombre, telefono, mascota, servicio, fecha_hora, duracion_min=30, origen="dueno",
