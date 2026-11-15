@@ -69,7 +69,7 @@ Diagramas (comercial, flujo del agente y arquitectura): `docs/diagramas/`.
 | `operacion.py` | Operación confiable: `pati.log` con rotación, copia diaria, avisos de caída y de cupo |
 | `Iniciar_Pati.bat` | Enciende Pati, evita dos instancias y la reinicia si se cae |
 
-**Tablas de `pati.db`:** `personas`, `conversaciones`, `mensajes`, `mensajes_procesados`, `pausas` · `tareas`, `eventos` (historial de cada cambio) · `encuestas`, `encuesta_envios`, `votos` · `citas`, `mascotas`, `recordatorios`, `resumen_diario` · `avisos_pendientes` (cola de avisos).
+**Tablas de `pati.db`:** `personas`, `conversaciones`, `mensajes`, `mensajes_procesados`, `pausas` · `tareas`, `eventos` (historial de cada cambio) · `encuestas`, `encuesta_envios`, `votos` · `citas`, `mascotas`, `recordatorios`, `resumen_diario` · `avisos_pendientes` (cola de avisos) · `envios` (cada mensaje que Pati envía, con su tipo, línea, a quién y largo; sin contenido) · `uso_ia` (llamadas a Gemini por día y modelo).
 
 **Scheduler (APScheduler, hora de Lima):** cada minuto → recordatorios, seguimiento, encuestas y avisos pendientes; cada 30 min → recordatorios de citas; cada 10 min → vigilancia del cupo de Gemini; diario → resumen 19:00, copia 03:00, check-in (opcional); a las horas elegidas → reporte de estado.
 
@@ -79,6 +79,7 @@ Diagramas (comercial, flujo del agente y arquitectura): `docs/diagramas/`.
 - **Copias:** cada madrugada `datos/copias/pati_AAAA-MM-DD.db` (últimas 7).
 - **Avisos al dueño** si Pati se cerró sin avisar (marca `datos/pati_corriendo.txt`) o si Gemini llega al 80 % del cupo diario.
 - **Cola de avisos:** `db.encolar_aviso(telefono, texto)` deja un mensaje que Pati envía por la línea central en el próximo minuto. Úsala para escribir a alguien **sin abrir una segunda conexión** (nunca abras dos conexiones con la misma sesión: WhatsApp cierra la sesión).
+- **Métricas de uso y costos:** todo envío queda en `envios` con su tipo (`respuesta`, `tarea_enviada`, `seguimiento_previo|vencida|escalada`, `resumen_diario`, `reporte_estado`, `checkin`, `encuesta`, `recordatorio_cita`, `aviso_al_dueno`, `aviso_manual`...). El tipo se marca con `with db.como("tipo"):` alrededor del envío; si no se marca, es `respuesta`. Las llamadas a Gemini se acumulan por día en `uso_ia`. Para un resumen de uso (sin teléfonos ni contenido) hay un script de ejemplo en `datos/reporte_uso.py` (local, no se sube).
 - **Cambios de equipo en vivo:** editar `personas.json` + actualizar la base; no hace falta reiniciar. Cambios de **código** sí requieren reiniciar (Ctrl+C y `S` en la ventana, y abrir de nuevo "Iniciar Pati").
 - Gemini gratis: `gemini-3.1-flash-lite` y `gemini-3.5-flash-lite`, 500 peticiones/día cada uno. Si la IA falla, los botones y comandos siguen funcionando.
 

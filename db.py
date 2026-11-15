@@ -3,9 +3,13 @@
 Para cargar a las personas: copia personas.example.json a personas.json,
 edítalo con los datos reales y ejecuta  python db.py
 """
+import contextlib
+import contextvars
 import json
 import os
 import sqlite3
+from datetime import datetime
+from zoneinfo import ZoneInfo
 
 from dotenv import load_dotenv
 
@@ -142,6 +146,23 @@ def init():
             CREATE TABLE IF NOT EXISTS mensajes_procesados(
                 id TEXT PRIMARY KEY,
                 creado_en TEXT NOT NULL DEFAULT (datetime('now','localtime'))
+            );
+            -- Cada mensaje que Pati envía, con su tipo (sin teléfono ni contenido): sirve para medir uso y costos
+            CREATE TABLE IF NOT EXISTS envios(
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                creado_en TEXT NOT NULL DEFAULT (datetime('now','localtime')),
+                tipo TEXT NOT NULL,
+                linea TEXT NOT NULL,
+                persona_id INTEGER,            -- a quién se envió (si está registrada)
+                largo INTEGER NOT NULL DEFAULT 0,
+                botones INTEGER NOT NULL DEFAULT 0
+            );
+            -- Llamadas a Gemini por día y modelo (historial; el contador de uso_gemini.json solo guarda el día actual)
+            CREATE TABLE IF NOT EXISTS uso_ia(
+                dia TEXT NOT NULL,
+                modelo TEXT NOT NULL,
+                llamadas INTEGER NOT NULL DEFAULT 0,
+                PRIMARY KEY(dia, modelo)
             );
             -- Avisos de Pati a una persona, puestos desde fuera (p. ej. el centro operacional): el programa los envía solo
             CREATE TABLE IF NOT EXISTS avisos_pendientes(
@@ -780,6 +801,45 @@ def recordatorios_pendientes():
 def marcar_recordatorio_enviado(rid):
     with conn() as c:
         c.execute("UPDATE recordatorios SET enviado=1 WHERE id=?", (rid,))
+
+
+# ── Registro de envíos y de uso de IA (métricas de operación) ────────────────
+
+_tipo_envio = contextvars.ContextVar("tipo_envio", default="respuesta")
+
+
+@contextlib.contextmanager
+def como(tipo):
+    """Todo lo que Pati envíe dentro de este bloque se anota con ese tipo (p. ej. "seguimiento_previo")."""
+    token = _tipo_envio.set(tipo)
+    try:
+        yield
+    finally:
+        _tipo_envio.reset(token)
+
+
+def tipo_envio():
+    return _tipo_envio.get()
+
+
+def log_envio(linea, telefono, largo, botones=False, tipo=None):
+    """Anota un envío. Nunca rompe el programa: si falla, solo se pierde la métrica."""
+    try:
+        p = persona_por_id(telefono) if telefono else None
+        with conn() as c:
+            c.execute("INSERT INTO envios(tipo, linea, persona_id, largo, botones) VALUES(?,?,?,?,?)",
+                      (tipo or tipo_envio(), linea, p["id"] if p else None, int(largo), 1 if botones else 0))
+    except Exception as e:
+        print(f"[AVISO métricas] no pude anotar el envío ({type(e).__name__})")
+
+
+def registrar_uso_ia(modelo):
+    """Suma una llamada a Gemini en el historial diario (hora de Lima)."""
+    dia = datetime.now(ZoneInfo("America/Lima")).strftime("%Y-%m-%d")
+    with conn() as c:
+        c.execute("CREATE TABLE IF NOT EXISTS uso_ia(dia TEXT NOT NULL, modelo TEXT NOT NULL, llamadas INTEGER NOT NULL DEFAULT 0, PRIMARY KEY(dia, modelo))")
+        c.execute("INSERT INTO uso_ia(dia, modelo, llamadas) VALUES(?,?,1) "
+                  "ON CONFLICT(dia, modelo) DO UPDATE SET llamadas = llamadas + 1", (dia, modelo))
 
 
 def encolar_aviso(telefono, texto):

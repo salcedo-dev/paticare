@@ -1432,17 +1432,19 @@ def ejecutar_seguimiento(salida):
         quien, tel, tarea = t["resp_nombre"], t["resp_telefono"], t["actividad"]
         try:
             if not t["rec_previo"] and 0 < faltan <= cfg["recordar_min_antes"]:
-                _enviar_con_botones(
-                    salida, tel, f"⏰ En {max(1, round(faltan))} min vence: *{tarea}*"
-                    + ("" if _botones_activos() else "\n✅ *listo* · ⏳ *más tiempo*"),
-                    botones_tarea(t["id"], con_problema=False))
+                with db.como("seguimiento_previo"):
+                    _enviar_con_botones(
+                        salida, tel, f"⏰ En {max(1, round(faltan))} min vence: *{tarea}*"
+                        + ("" if _botones_activos() else "\n✅ *listo* · ⏳ *más tiempo*"),
+                        botones_tarea(t["id"], con_problema=False))
                 db.marcar_seguimiento(t["id"], "rec_previo")
                 hechos.append(("previo", t["id"]))
             elif faltan <= 0 and not t["rec_vencida_en"]:
-                _enviar_con_botones(
-                    salida, tel, f"⏳ Ya pasó la hora de *{tarea}* ({etiqueta_plazo(t['vence_en'])}). ¿La hiciste?"
-                    + ("" if _botones_activos() else "\n✅ *listo* · ⚠️ *problema* · ⏳ *más tiempo*"),
-                    botones_tarea(t["id"]))
+                with db.como("seguimiento_vencida"):
+                    _enviar_con_botones(
+                        salida, tel, f"⏳ Ya pasó la hora de *{tarea}* ({etiqueta_plazo(t['vence_en'])}). ¿La hiciste?"
+                        + ("" if _botones_activos() else "\n✅ *listo* · ⚠️ *problema* · ⏳ *más tiempo*"),
+                        botones_tarea(t["id"]))
                 db.marcar_seguimiento(t["id"], "rec_previo")
                 db.marcar_seguimiento(t["id"], "rec_vencida_en", ahora_n.isoformat())
                 estado = db.get_estado(t["resp_id"])
@@ -1453,7 +1455,7 @@ def ejecutar_seguimiento(salida):
                   and (ahora_n - datetime.fromisoformat(t["rec_vencida_en"])).total_seconds() / 60 >= cfg["gracia_min"]):
                 if t["resp_rol"] != "maestro":  # el dueño no se avisa a sí mismo
                     _notificar_duenos(salida, f"🔴 *{quien}* no completó a tiempo: {tarea}\n"
-                                      f"Vencía {etiqueta_plazo(t['vence_en'])}. Ya le avisé.")
+                                      f"Vencía {etiqueta_plazo(t['vence_en'])}. Ya le avisé.", tipo="seguimiento_escalada")
                 db.marcar_seguimiento(t["id"], "aviso_dueno")
                 hechos.append(("escalada", t["id"]))
         except Exception as e:  # un fallo de envío no debe frenar al resto; se reintenta el siguiente minuto
@@ -1661,8 +1663,9 @@ def _confirmar(salida, dueno, prop):
         for it in res["items"]:
             w, t = it["trabajador"], it["tarea"]
             try:
-                _enviar_con_botones(salida, w["telefono"], mensaje_trabajador(w["nombre"], t, botones=_botones_activos()),
-                                    botones_tarea(it["tarea_id"], con_mas_tiempo=bool(t.get("vence"))))
+                with db.como("tarea_enviada"):
+                    _enviar_con_botones(salida, w["telefono"], mensaje_trabajador(w["nombre"], t, botones=_botones_activos()),
+                                        botones_tarea(it["tarea_id"], con_mas_tiempo=bool(t.get("vence"))))
                 enviadas.append(f"{w['nombre']}: {t['actividad']}")
             except Exception as e:
                 print(f"[ERROR envío] tarea {it['tarea_id']} -> {w['nombre']}: {e}")
@@ -1706,10 +1709,11 @@ def _pedir_plazo(salida, persona, tarea):
            "Escríbela así: *6pm*, *18:30* o *en 30 minutos*.")
 
 
-def _notificar_duenos(salida, mensaje):
+def _notificar_duenos(salida, mensaje, tipo="aviso_al_dueno"):
     for d in db.duenos():
         try:
-            salida.enviar(d["telefono"], mensaje)
+            with db.como(tipo):
+                salida.enviar(d["telefono"], mensaje)
         except Exception as e:
             print(f"[ERROR notif dueño] {e}")
 
@@ -2033,7 +2037,8 @@ def _notificar_atencion(salida, mensaje):
     """
     for d in db.personas_con_extra("atencion") or db.duenos():
         try:
-            salida.enviar(d["telefono"], mensaje)
+            with db.como("aviso_a_atencion"):
+                salida.enviar(d["telefono"], mensaje)
         except Exception as e:
             print(f"[ERROR aviso a atención] {e}")
 

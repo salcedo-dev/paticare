@@ -99,6 +99,12 @@ def _recordar(resp):
 _botones_enviados = OrderedDict()  # id del mensaje de Pati -> {etiqueta normalizada: id del botón} (respaldo por texto)
 
 
+def _anotar(cliente, jid, texto, botones=False, tipo=None):
+    """Anota el envío (tipo, línea, a quién y largo; no el contenido) para medir uso y costos."""
+    linea = "corporativa" if (corporativa is not None and cliente is corporativa) else "central"
+    db.log_envio(linea, getattr(jid, "User", None), len(texto), botones, tipo)
+
+
 def _recordar_botones(resp, botones):
     _botones_enviados[getattr(resp, "ID", None)] = {logica.norm(etiqueta): bid for etiqueta, bid in botones}
     while len(_botones_enviados) > 500:
@@ -118,7 +124,9 @@ def responder(cliente, texto, msg, botones=None):
     if botones:
         return enviar(cliente, msg.Info.MessageSource.Chat, texto, botones)
     _pausa_humana(cliente, msg.Info.MessageSource.Chat, texto)
-    return _recordar(cliente.reply_message(texto, msg))
+    resp = _recordar(cliente.reply_message(texto, msg))
+    _anotar(cliente, msg.Info.MessageSource.Chat, texto)
+    return resp
 
 
 def enviar(cliente, jid, texto, botones=None):
@@ -128,11 +136,14 @@ def enviar(cliente, jid, texto, botones=None):
         try:
             resp = cliente.send_interactive_message(jid, _mensaje_botones(texto, botones))
             _recordar_botones(resp, botones)
+            _anotar(cliente, jid, texto, botones=True)
             return _recordar(resp)  # imprescindible: así Pati no confunde su propio mensaje con una persona escribiendo
         except Exception as e:
             print(f"[BOTONES] No se pudieron enviar botones ({type(e).__name__}: {e}); va como texto")
             texto += "\nResponde: " + " · ".join(etiqueta for etiqueta, _ in botones[:3])
-    return _recordar(cliente.send_message(jid, texto))
+    resp = _recordar(cliente.send_message(jid, texto))
+    _anotar(cliente, jid, texto)
+    return resp
 
 
 def _linea_clientes():
@@ -168,7 +179,8 @@ def resumen_diario_job():
     enviados = 0
     for dueno in db.duenos():
         try:
-            enviar(central, build_jid(dueno["telefono"]), texto)
+            with db.como("resumen_diario"):
+                enviar(central, build_jid(dueno["telefono"]), texto)
             enviados += 1
             print(f"[RESUMEN] Enviado a {dueno['nombre']}")
         except Exception as e:
@@ -184,7 +196,8 @@ def reporte_estado_job():
         return
     for dueno in db.duenos():
         try:
-            enviar(central, build_jid(dueno["telefono"]), texto)
+            with db.como("reporte_estado"):
+                enviar(central, build_jid(dueno["telefono"]), texto)
             print(f"[REPORTE] Enviado a {dueno['nombre']}")
         except Exception as e:
             print(f"[ERROR reporte] {e}")
@@ -204,7 +217,9 @@ class SalidaJob:
 def encuestas_job():
     """Cada minuto: recuerda una vez a quien no votó y manda al dueño el resumen cuando pasa el tiempo."""
     try:
-        for tipo, encuesta_id in logica.revisar_encuestas(SalidaJob()):
+        with db.como("encuesta_seguimiento"):
+            hechos = logica.revisar_encuestas(SalidaJob())
+        for tipo, encuesta_id in hechos:
             print(f"[ENCUESTAS] {tipo} (encuesta {encuesta_id})")
     except Exception as e:
         print(f"[ERROR encuestas] {type(e).__name__}: {e}")
@@ -213,7 +228,8 @@ def encuestas_job():
 def checkin_job():
     """Check-in diario del equipo ("¿cómo va tu día?"), a la hora de negocio.json (lunes a sábado)."""
     try:
-        r = logica.enviar_checkin(SalidaJob())
+        with db.como("checkin"):
+            r = logica.enviar_checkin(SalidaJob())
         if r:
             print(f"[CHECK-IN] Enviado a {len(r[1])} persona(s)" + (f"; fallaron: {', '.join(r[2])}" if r[2] else ""))
     except Exception as e:
@@ -233,7 +249,8 @@ def enviar_recordatorios_job():
     """Revisa cada minuto si hay recordatorios que enviar a clientes (por la línea del negocio)."""
     for rec in db.recordatorios_pendientes():
         try:
-            enviar(_linea_clientes(), build_jid(rec["telefono"]), rec["mensaje"])
+            with db.como("recordatorio_cliente"):
+                enviar(_linea_clientes(), build_jid(rec["telefono"]), rec["mensaje"])
             db.marcar_recordatorio_enviado(rec["id"])
             print(f"[RECORDATORIO] Enviado a {rec['cliente']} ({rec['telefono']})")
         except Exception as e:
@@ -248,7 +265,8 @@ def enviar_citas_job():
         horas_antes = (fecha_cita - ahora).total_seconds() / 3600
         if 0 < horas_antes <= 24:
             try:
-                enviar(_linea_clientes(), build_jid(cita["telefono"]), logica.mensaje_recordatorio_cita(cita))
+                with db.como("recordatorio_cita"):
+                    enviar(_linea_clientes(), build_jid(cita["telefono"]), logica.mensaje_recordatorio_cita(cita))
                 db.marcar_cita_recordatorio_enviado(cita["id"])
                 print(f"[CITA RECORDATORIO] Enviado a {cita['cliente_nombre']} ({cita['telefono']})")
             except Exception as e:
@@ -259,7 +277,8 @@ def avisar_duenos(texto):
     """Aviso de Pati al/los dueño(s) por la línea central. Nunca rompe el programa."""
     for dueno in db.duenos():
         try:
-            enviar(central, build_jid(dueno["telefono"]), texto)
+            with db.como("aviso_al_dueno"):
+                enviar(central, build_jid(dueno["telefono"]), texto)
         except Exception as e:
             print(f"[ERROR aviso al dueño] {type(e).__name__}: {e}")
 
@@ -268,7 +287,8 @@ def avisos_job():
     """Cada minuto: envía por la línea central los avisos que dejó el centro operacional (db.encolar_aviso)."""
     for aviso in db.avisos_pendientes():
         try:
-            enviar(central, build_jid(aviso["telefono"]), aviso["texto"])
+            with db.como("aviso_manual"):
+                enviar(central, build_jid(aviso["telefono"]), aviso["texto"])
             db.marcar_aviso_enviado(aviso["id"])
             print(f"[AVISO] Enviado a {aviso['telefono']}")
         except Exception as e:
@@ -349,6 +369,7 @@ def enviar_encuesta(cliente, jid, pregunta, opciones, multiple=False):
     resp = cliente.send_message(
         jid, cliente.build_poll_vote_creation(pregunta, opciones, VoteType.MULTIPLE if multiple else VoteType.SINGLE))
     _bitacora("central", "-", "ENCUESTA ENVIADA", f"{getattr(resp, 'ID', '?')} a {jid.User if hasattr(jid, 'User') else jid}")
+    _anotar(cliente, jid, pregunta, tipo="encuesta")
     return getattr(_recordar(resp), "ID", None)  # el id del mensaje: con él se reconocen los votos (también tras reiniciar)
 
 

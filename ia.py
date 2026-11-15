@@ -91,6 +91,11 @@ def _registrar_uso(modelo):
             datos["modelos"][modelo] = n
             with open(USO_ARCHIVO, "w", encoding="utf-8") as f:
                 json.dump(datos, f)
+        try:
+            import db  # import tardío: ia.py casi no depende de la base
+            db.registrar_uso_ia(modelo)  # historial diario (el JSON solo guarda el día actual)
+        except Exception as e:
+            print(f"[AVISO uso] no pude guardar el historial de uso ({type(e).__name__})")
         limite = LIMITE_RPD.get(modelo, LIMITE_RPD_OTROS)
         if n >= limite * 0.8 and (n == int(limite * 0.8) or n % 10 == 0 or n >= limite):
             _log(f"AVISO: {modelo} lleva {n}/{limite} peticiones hoy")

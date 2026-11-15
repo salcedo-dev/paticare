@@ -538,6 +538,68 @@ class TestReportesPeriodicos(Base):
         self.assertNotIn("reporte_estado_job", trabajos)
 
 
+class ClienteFalso:
+    """Cliente de WhatsApp mínimo: solo responde con un mensaje que tiene ID."""
+
+    def __init__(self):
+        self.n = 0
+
+    def send_chat_presence(self, *a, **k):
+        pass
+
+    def send_message(self, jid, texto):
+        self.n += 1
+        return SimpleNamespace(ID=f"X{self.n}")
+
+    def send_interactive_message(self, jid, m):
+        self.n += 1
+        return SimpleNamespace(ID=f"B{self.n}")
+
+    def reply_message(self, texto, msg):
+        self.n += 1
+        return SimpleNamespace(ID=f"R{self.n}")
+
+    def build_poll_vote_creation(self, pregunta, opciones, tipo):
+        return ("encuesta", pregunta, opciones)
+
+
+class TestRegistroDeEnvios(Base):
+    def tipos(self):
+        return [(f["tipo"], f["linea"], f["botones"]) for f in self.filas("envios")]
+
+    def test_enviar_y_responder_se_anotan_como_respuesta(self):
+        cliente = ClienteFalso()
+        jid = build_jid("51900000003")
+        main.enviar(cliente, jid, "hola")
+        main.enviar(cliente, jid, "con botones", [("Listo", "listo:1")])
+        main.responder(cliente, "citada", fake_msg())
+        self.assertEqual(self.tipos(), [("respuesta", "central", 0), ("respuesta", "central", 1), ("respuesta", "central", 0)])
+        self.assertEqual(self.filas("envios")[0]["persona_id"], db.persona_por_id("51900000003")["id"])
+
+    def test_el_tipo_del_bloque_manda(self):
+        with db.como("resumen_diario"):
+            main.enviar(ClienteFalso(), build_jid("51900000001"), "resumen")
+        self.assertEqual(self.tipos(), [("resumen_diario", "central", 0)])
+
+    def test_los_jobs_marcan_su_tipo(self):
+        db.encolar_aviso("51900000003", "Hola")
+        with mock.patch.object(main, "central", ClienteFalso()), mock.patch.object(logica, "texto_resumen_diario", return_value="r"):
+            main.avisos_job()
+            main.resumen_diario_job()
+        self.assertEqual([t for t, _, _ in self.tipos()], ["aviso_manual", "resumen_diario"])
+
+    def test_las_encuestas_se_anotan(self):
+        main.enviar_encuesta(ClienteFalso(), build_jid("51900000003"), "¿Cómo va?", ["Bien", "Mal"])
+        self.assertEqual(self.tipos(), [("encuesta", "central", 0)])
+
+    def test_si_falla_el_envio_no_se_anota(self):
+        cliente = ClienteFalso()
+        cliente.send_message = mock.Mock(side_effect=RuntimeError("sin red"))
+        with self.assertRaises(RuntimeError):
+            main.enviar(cliente, build_jid("51900000003"), "hola")
+        self.assertEqual(self.filas("envios"), [])
+
+
 class TestAvisosPendientes(Base):
     def test_se_envia_por_la_central_y_no_se_repite(self):
         db.encolar_aviso("51900000003", "Hola Mafer")
