@@ -1,12 +1,21 @@
 """Lo que un trabajador escribe libremente: Pati responde lo que sabe y el resto se lo pasa al dueño."""
 from datetime import timedelta
+from unittest import mock
 
 import db
+import ia
 import logica
 from test_seguimiento import AHORA, DUENO, MAFER, Base, hora
 
 
 class TestMensajesLibresDelTrabajador(Base):
+    def setUp(self):
+        super().setUp()
+        # Sin Gemini real: si la IA falla, el mensaje libre se le pasa al dueño (lo que estas pruebas verifican)
+        p = mock.patch.object(ia, "interpretar_trabajador", mock.Mock(side_effect=ia.GeminiError("transitorio", "prueba")))
+        p.start()
+        self.addCleanup(p.stop)
+
     def test_un_pedido_se_le_pasa_al_dueno_y_se_le_avisa_al_trabajador(self):
         self.dice(self.mafer, "me pueden re asignar las tareas?")  # la frase exacta del chat de Olenka
         aviso = self.avisos_a(DUENO)[0]
@@ -88,6 +97,9 @@ class TestMensajesLibresDelTrabajador(Base):
 class TestVariosDuenos(Base):
     def setUp(self):
         super().setUp()
+        p = mock.patch.object(ia, "interpretar_trabajador", mock.Mock(side_effect=ia.GeminiError("transitorio", "prueba")))
+        p.start()
+        self.addCleanup(p.stop)
         with db.conn() as c:
             c.execute("INSERT INTO personas(telefono, nombre, rol) VALUES('51900000077','Doctor','maestro')")
         self.doctor = db.persona_por_id("51900000077")

@@ -112,7 +112,8 @@ def _cmd_ayuda(salida, dueno, args, prop):
 def _cmd_equipo(salida, dueno, args, prop):
     """Las personas registradas y su rol (datos reales de la base)."""
     with db.conn() as c:
-        filas = c.execute("SELECT nombre, rol, extras FROM personas WHERE rol IN ('maestro','trabajador') ORDER BY id").fetchall()
+        filas = c.execute("SELECT nombre, rol, extras FROM personas WHERE rol IN ('maestro','trabajador') AND grupo=? ORDER BY id",
+                          (db.grupo_actual(),)).fetchall()
     lineas = ["👥 *Tu equipo*"]
     for f in filas:
         extras = [x for x in (f["extras"] or "").split(",") if x]

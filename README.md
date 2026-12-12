@@ -5,6 +5,20 @@ Proyecto del curso Plan de Negocios (PUCP). Pati ayuda al dueño de una veterina
 
 **Hipótesis a validar:** "el dueño puede delegar y supervisar su veterinaria desde WhatsApp, sin perseguir a cada trabajador".
 
+> **Última actualización:** 12 de diciembre de 2026 · **808 pruebas pasan** (sin WhatsApp ni Gemini).
+> **Estado:** proyecto académico finalizado. Obtuvo el **2.º puesto** en el concurso de emprendimiento del curso (diciembre de 2026).
+> El código queda como referencia; no hay desarrollo activo planeado.
+
+## Qué es PatiCare (resumen)
+
+- **Qué se vende:** un servicio de **delegación y supervisión por WhatsApp** para dueños de negocios pequeños de salud y
+  bienestar en Perú (primer caso: veterinarias). Pati es la cara; el valor está en las garantías: seguimiento de plazos,
+  confirmación del dueño y que cada trabajador vea solo lo suyo.
+- **Casi todo es de reglas fijas.** La IA (Gemini) se usa para entender el texto libre y las notas de voz; botones,
+  comandos, encuestas, seguimiento y citas no la usan.
+- **Cómo corre:** un programa en Python en una PC con Windows encendida, conectado a WhatsApp con la biblioteca neonize
+  (no es la API oficial), con base SQLite y un scheduler.
+
 ## Qué hace
 
 | Rol | Puede |
@@ -17,6 +31,54 @@ Proyecto del curso Plan de Negocios (PUCP). Pati ayuda al dueño de una veterina
 Reglas del producto: Pati **nunca inventa datos** (si falta algo, pregunta); toda acción que envía mensajes a otros
 requiere confirmación del dueño; cada trabajador solo ve lo suyo; se ignoran grupos, mensajes propios y números
 no registrados; mensajes en español, amables y cortos.
+
+## Todo lo que Pati puede hacer hoy
+
+**Para el dueño**
+- Delegar escribiendo normal o con **notas de voz** («Mafer, limpia el quirófano para las 5»). Pati propone y el dueño
+  confirma con SÍ/NO o ajusta («sin Mafer», «solo a Ana»).
+- **Comandos con punto** (`.tarea`, `.estado`, `.encuesta`, `.resultados`, `.checkin`, `.recordar`, `.resolver`,
+  `.cancelar`, `.reasignar`, `.plazo`, `.aviso`, `.historial`, `.agenda`, `.deshacer`, `.ayuda`), sin IA.
+- **Control sobre tareas enviadas:** cancelar, reasignar, cambiar plazo, recordar, avisar al equipo y deshacer.
+- **Encuestas nativas** de WhatsApp al equipo y **check-in** diario («¿Cómo va tu día?»).
+- **Seguimiento automático** de plazos (aviso previo, aviso de vencida y escalada al dueño), resumen diario a las
+  19:00 y reportes a las horas elegidas.
+- **Agregar gente al equipo por chat**: escribir «Ashley 900 000 234» abre una confirmación para dar de alta a esa persona.
+- **Inducción guiada** la primera vez: bienvenida corta con 3 botones (*Suma a tu equipo*, *Mira qué puedo hacer*,
+  *Iniciar inducción*). La inducción avanza solo cuando el dueño hace de verdad cada cosa (mandar un audio, poner un
+  plazo, pedir el estado, lanzar una encuesta, controlar una tarea). Se puede saltar con `saltar` o `salir`.
+- **Varios dueños**: todos reciben los avisos.
+
+**Para el trabajador**
+- Recibe solo sus tareas, cortas, con plazo y botones **✅ Listo · ⚠️ Problema · ⏳ Más tiempo** (15/30/60 min).
+- Con varias tareas abiertas, Pati le muestra un selector. Si escribe libre o manda un audio, Pati lo entiende y se lo
+  pasa al dueño cuando hace falta.
+
+**Para el cliente (línea corporativa, opcional)**
+- Menú → servicio → día → hora libre → mascota → confirmar. Recordatorio 24 h antes, «mis citas», cancelar y
+  reprogramar. Si necesita a una persona, se deriva a atención. *(Implementado y probado con tests; no se usó en vivo
+  en el concurso.)*
+
+**Modo registro de prueba (para que un jurado pruebe a Pati con su propio celular)**
+- Con `"registro_demo": true` en `negocio.json`, quien escribe «quiero probarte» desde un número desconocido pasa por
+  un registro guiado (nombre → dueño o empleado), sin IA.
+- **Dueño de prueba:** recibe un código de 4 dígitos que el **admin** aprueba (`aprobar [código]`, `rechazar [código]`,
+  `solicitudes`, `retirar demo`). Al aprobarse obtiene su **código de equipo**.
+- **Empleado de prueba:** entra con el código de equipo de su dueño, sin pasar por el admin.
+- **Equipos aislados:** cada dueño de prueba tiene su propio equipo (`personas.grupo = demo-XXXX`); las tareas, listas
+  y avisos de un equipo nunca se mezclan con los del equipo real ni con otros equipos de prueba.
+- Protecciones: 5 intentos errados bloquean 1 hora, las solicitudes vencen a las 2 horas y hay un tope de 30 pendientes.
+- Quien pide **borrar sus datos** no recibe una promesa falsa: Pati avisa al admin para que lo haga una persona.
+
+**Detalles de experiencia**
+- **Stickers** de Pati (carpeta `stickers/`) en la bienvenida y la ayuda.
+- Mensajes cortos en español simple; Pati no repite «sigo esperando tu SÍ» si la propuesta está incompleta.
+- Anti-bucle: pausa de 5 min cuando una persona del negocio escribe en un chat, y se ignoran mensajes de más de 10 min.
+
+**Operación**
+- `pati.log` con rotación, copia diaria de la base (últimas 7), aviso al dueño si Pati se cerró sin avisar o si Gemini
+  llega al 80 % del cupo diario, cola de avisos, y registro de cada mensaje enviado por tipo (`envios`) y de las llamadas
+  a Gemini por día (`uso_ia`), sin teléfonos ni contenido.
 
 ## Arquitectura
 
@@ -45,7 +107,13 @@ WhatsApp ⇄ main.py (neonize, pausa "humana", scheduler)
 | `ia.py` | Cliente REST de Gemini (errores diferenciados, reintento, cadena de modelos de respaldo) e interpretación del dueño |
 | `negocio.py` | Perfil del negocio: rubro, servicios, horario (`negocio.json`) |
 | `db.py` | Esquema SQLite y consultas |
-| `test_flujos.py`, `test_ia.py` | Pruebas con aserciones, sin WhatsApp ni Gemini |
+| `comandos.py` | Comandos del dueño con punto (reglas fijas, sin IA) |
+| `registro.py` | Modo registro de prueba: pasos, códigos, aprobación del admin y bloqueos |
+| `altas.py` | Altas de personas por chat («Ashley 900 000 234») y su confirmación |
+| `onboarding.py` | Bienvenida con botones e inducción guiada del dueño |
+| `agenda.py`, `operacion.py` | Horarios y cupos de citas; log, copias y avisos de caída |
+| `stickers/` | Stickers de Pati (`.webp`) |
+| `test_*.py` | Pruebas con aserciones, sin WhatsApp ni Gemini (808) |
 
 ## Instalación (Windows, PowerShell)
 
@@ -283,4 +351,8 @@ venv\Scripts\python.exe -m unittest -v
   pausas aleatorias, solo escribir a quien está registrado. Para producción real, evaluar la API oficial de WhatsApp Business.
 - El plan gratis de Gemini tiene límites diarios y por minuto; los 503 de Google ocurren en horas de alta demanda.
   Pati distingue "sin cupo", "servicio saturado" y "error de configuración" y no ejecuta nada ante un fallo.
-- Aún no soporta audios, Google Calendar, ni varios locales. Los recordatorios usan la hora del servidor (debe estar en Lima).
+- Los audios se entienden solo en la **línea central** (equipo), hasta 2 minutos; en la línea de clientes solo se leen textos.
+- Aún no soporta Google Calendar, una «nube» de documentos por negocio, notas de voz de respuesta, grupos de WhatsApp
+  ni varios negocios en un mismo servidor (hoy es una PC por negocio). Los recordatorios usan la hora del servidor (debe estar en Lima).
+- Gemini gratis puede devolver 503 o tardar en horas de mucha demanda: en ese caso el texto libre y los audios se quedan
+  sin respuesta, pero los botones y los comandos con punto siguen funcionando.

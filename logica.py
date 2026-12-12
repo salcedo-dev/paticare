@@ -6,6 +6,7 @@ Quien la use debe darle una "salida" con dos métodos y un atributo:
     salida.linea                      -> "central" (dueño y equipo) o "corporativa" (clientes del negocio)
 main.py conecta esto con WhatsApp; los tests usan una salida falsa.
 """
+import functools
 import re
 import time
 import unicodedata
@@ -16,6 +17,18 @@ import agenda
 import db
 import ia
 import negocio
+import altas
+import onboarding
+import registro
+
+
+def _en_su_grupo(funcion):
+    """Atiende el mensaje dentro del grupo de la persona: el equipo de prueba (jurado) nunca ve ni toca al equipo real."""
+    @functools.wraps(funcion)
+    def envuelta(salida, persona, *args, **kwargs):
+        with db.en_grupo(db.grupo_de(persona)):
+            return funcion(salida, persona, *args, **kwargs)
+    return envuelta
 
 LIMA = ZoneInfo("America/Lima")
 PROPUESTA_TTL_HORAS = 12  # una propuesta sin confirmar caduca
@@ -205,8 +218,23 @@ def _linea(salida):
     return getattr(salida, "linea", "central")
 
 
+PIDE_SI_NO = "Responde *SÍ* o *NO*"
+BOTONES_SI_NO = [("✅ Sí", "si:0"), ("❌ No", "no:0")]  # el "0" es de relleno: estos botones no son de una tarea
+
+
+def _pide_si_no(salida, persona, texto):
+    """¿Es un mensaje que le pide el SÍ/NO al dueño por la línea central (y los botones están activos)?"""
+    return PIDE_SI_NO in texto and _linea(salida) == "central" and persona["rol"] == "maestro" and _botones_activos()
+
+
 def _decir(salida, persona, texto, botones=None):
-    """Responde y guarda lo que Pati dijo (el historial le da contexto a la IA). `botones`: [(etiqueta, id)] opcional."""
+    """Responde y guarda lo que Pati dijo (el historial le da contexto a la IA). `botones`: [(etiqueta, id)] opcional.
+
+    Lo que le pide el SÍ/NO al dueño lleva solo los botones ✅ Sí / ❌ No (también puede escribirlos).
+    """
+    if botones is None and _pide_si_no(salida, persona, texto):
+        texto = texto.replace(" " + PIDE_SI_NO, "").replace(PIDE_SI_NO, "").replace("?.", "?").rstrip()  # los botones ya lo dicen
+        botones = BOTONES_SI_NO
     db.log_mensaje(persona["id"], "pati", texto, _linea(salida))
     if botones and _botones_activos():
         salida.responder(texto, botones=botones)
@@ -214,9 +242,23 @@ def _decir(salida, persona, texto, botones=None):
         salida.responder(texto)
 
 
+def _botones_equipo():
+    """¿Los mensajes a los trabajadores llevan botones? Se apaga con "botones_equipo": false (texto simple, llega siempre)."""
+    return _botones_activos() and bool(negocio.config().get("botones_equipo", True))
+
+
 def _botones_activos():
     """¿El negocio usa botones de WhatsApp en los avisos al equipo? (negocio.json: "botones"; apagado si no se dice)."""
     return bool(negocio.config().get("botones", False))
+
+
+def _decir_ob(salida, persona, texto, botones=None):
+    """Mensaje de la bienvenida/inducción con botones. Si los botones están apagados, las opciones van escritas para que se
+    puedan contestar escribiéndolas."""
+    if botones and not _botones_activos():
+        texto += "\n\nResponde: " + " · ".join(f"*{etiqueta}*" for etiqueta, _ in botones)
+        botones = None
+    _decir(salida, persona, texto, botones)
 
 
 def botones_tarea(tarea_id, con_mas_tiempo=True, con_problema=True):
@@ -231,7 +273,7 @@ def botones_tarea(tarea_id, con_mas_tiempo=True, con_problema=True):
 
 def _enviar_con_botones(salida, telefono, texto, botones):
     """salida.enviar con botones si están activos (sin pasar `botones` si no: otras salidas no lo conocen)."""
-    if botones and _botones_activos():
+    if botones and _botones_equipo():
         salida.enviar(telefono, texto, botones=botones)
     else:
         salida.enviar(telefono, texto)
@@ -317,12 +359,13 @@ def faltantes(tipo, datos):
 def resumen_propuesta(prop):
     tipo, d = prop["tipo"], prop["datos"]
     if tipo == "tareas":
-        lineas = ["📋 *Esto entendí:*"]
+        lineas = ["📋 *Tareas:*"] if len(d["tareas"]) > 1 else []
         for i, t in enumerate(d["tareas"], 1):
             quien = t.get("responsable") or "❓ sin responsable"
             cuando = f"⏰ {etiqueta_plazo(t['vence'])}" if t.get("vence") else t.get("horario")
-            extra = [x for x in (cuando, t.get("detalles")) if x]
-            txt = f"{i}. {quien}: {t['actividad']}"
+            # no repetir entre paréntesis algo que la actividad ya dice ("Llegar rápido a casa (rápido)")
+            extra = [x for x in (cuando, t.get("detalles")) if x and norm(x) not in norm(t["actividad"])]
+            txt = (f"{i}. " if len(d["tareas"]) > 1 else "📋 ") + f"{quien}: {t['actividad']}"
             if extra:
                 txt += f" ({'; '.join(extra)})"
             lineas.append(txt)
@@ -356,6 +399,13 @@ def texto_propuesta(prop, pregunta_ia=None):
         verbo = {"tareas": "¿Las envío?", "recordatorio": "¿Lo programo?", "cita": "¿La agendo?"}[prop["tipo"]]
         texto += f"\n\n{verbo} Responde *SÍ* o *NO*."
     return texto
+
+
+def _sigo_esperando(prop):
+    """Recordatorio de la propuesta pendiente: solo si ya está completa (lista para SÍ/NO); si falta algo, no se pide confirmar."""
+    if not prop or faltantes(prop["tipo"], prop["datos"]):
+        return ""
+    return "\n\n(Sigo esperando tu *SÍ* o *NO* para la propuesta anterior.)"
 
 
 def _nueva_propuesta(tipo, datos):
@@ -412,6 +462,10 @@ def flujo_dueno(salida, dueno, texto):
     if ejecutar_comando(salida, dueno, texto):
         return
 
+    # «tutorial», «primeros pasos»...: la guía de bienvenida (también sirve para repetirla)
+    if not prop and not estado.get("control") and onboarding.texto(salida, dueno, t, lambda tx, b=None: _decir_ob(salida, dueno, tx, b)):
+        return
+
     # Hay una propuesta nueva y una anterior sin resolver: hay que elegir
     if prop and alt:
         if _en(t, NO):
@@ -437,7 +491,7 @@ def flujo_dueno(salida, dueno, texto):
         return
 
     # Respuesta a una orden de control pendiente (cancelar, reasignar...): SÍ / NO / número
-    if _responder_control(salida, dueno, estado, t):
+    if _responder_control(salida, dueno, estado, t, texto):
         return
 
     # Encuestas al equipo (crear, resultados, check-in): antes que "cómo va..." para que no se confunda con el estado de tareas
@@ -446,9 +500,7 @@ def flujo_dueno(salida, dueno, texto):
 
     # Pide ayuda ("qué funciones tienes"): texto fijo, sin IA, sin tocar la propuesta pendiente
     if _es_pedido_ayuda(t):
-        texto_a = texto_ayuda_dueno(dueno)
-        if prop:
-            texto_a += "\n\n(Sigo esperando tu *SÍ* o *NO* para la propuesta anterior.)"
+        texto_a = texto_ayuda_dueno(dueno) + _sigo_esperando(prop)
         _decir(salida, dueno, texto_a)
         return
 
@@ -500,10 +552,12 @@ def flujo_dueno(salida, dueno, texto):
         return
 
     if r["accion"] == "ninguna":
-        resp = r["respuesta"] or AYUDA_DUENO
-        if prop:
-            resp += "\n\n(Sigo esperando tu *SÍ* o *NO* para la propuesta anterior.)"
+        resp = (r["respuesta"] or AYUDA_DUENO) + _sigo_esperando(prop)
         _decir(salida, dueno, resp)
+        return
+
+    if r.get("tipo") == "tareas" and not db.asignables():
+        _decir(salida, dueno, texto_como_agregar(dueno, sin_equipo=True))
         return
 
     estado.pop("control", None)  # una orden nueva a la IA reemplaza cualquier control sin confirmar
@@ -620,6 +674,10 @@ def _texto_confirmar_control(ctl, filas):
                 "¿Se lo envío? Responde *SÍ* o *NO*.")
     if a == "equipo":
         return _texto_equipo(ctl, filas)
+    if a == "alta":
+        rol = "dueño" if ctl["rol"] == "maestro" else "empleado"
+        return (f"Voy a agregar a *{ctl['nombre']}* (+{ctl['telefono']}) como *{rol}* de tu equipo y le escribo un mensaje de "
+                "bienvenida. ¿Confirmas? Responde *SÍ* o *NO*.")
     if a == "encuesta":
         return (f"Voy a enviar esta encuesta a {', '.join(ctl['nombres'])}:\n\n📊 *{ctl['pregunta']}*\n"
                 + "\n".join(f"• {o}" for o in ctl["opciones"])
@@ -641,6 +699,96 @@ def _proponer_control(salida, dueno, ctl, filas):
     _decir(salida, dueno, _texto_confirmar_control(ctl, filas))
 
 
+AGREGAR_GENTE_RE = re.compile(r"\b(registrar|agregar|anadir|sumar|meter|inscribir|incorporar|juntar|unir|vincular|dar de alta)\b"
+                              r".{0,30}\b(trabajadores|empleados|equipo|personal|colaboradores|gente|mi gente)\b"
+                              r"|\b(como|donde)\b.{0,25}\b(agrego|registro|anado|sumo|meto|uno)\b.{0,25}"
+                              r"\b(trabajadores|empleados|equipo|personal|colaboradores|gente)\b")
+CODIGO_EQUIPO_RE = re.compile(r"^(?:(?:dame|dime|cual es|muestrame|ver|quiero)\s+)?(?:(?:mi|el|tu)\s+)?"
+                              r"(?:codigo(?:\s+de\s+(?:mi\s+)?equipo)?|clave(?:\s+de\s+(?:mi\s+)?equipo)?)$")
+
+
+def texto_como_agregar(dueno, sin_equipo=False):
+    """Las dos formas de sumar gente al equipo: que se unan con el código de equipo, o agregarlos por su número."""
+    codigo = db.codigo_de_grupo(db.grupo_de(dueno))
+    cabeza = ("Todavía no tienes empleados en tu equipo 🙂 Primero súmalos y luego les mandas tareas.\n\n"
+              if sin_equipo else "Hay dos formas de sumar a tu equipo:\n\n")
+    if codigo:
+        return (cabeza + f"1️⃣ *Que se unan ellos:* escanean el QR, escriben *probar*, eligen *2* (empleado) y escriben tu "
+                f"*código de equipo: {codigo}*.\n"
+                "2️⃣ *Agrégalos tú:* escríbeme *agrega a Ana 987654321* (su nombre y su WhatsApp).")
+    return cabeza + "Escríbeme *agrega a Ana 987654321* (su nombre y su WhatsApp) y yo la registro, con tu SÍ."
+
+
+def _esperando_equipo(dueno):
+    """¿Pati espera que este dueño arme su equipo? (está en el paso 1 de la guía o todavía no tiene empleados)"""
+    return db.get_estado(dueno["id"]).get("onboarding") == "equipo" or not db.asignables()
+
+
+def _alta_siguiente(salida, dueno, ctl):
+    """Agregar a alguien: pide lo que falta (nombre o WhatsApp), avisa si hay un problema o pide el SÍ."""
+    nombre, tel, malo = ctl.get("nombre"), ctl.get("telefono"), ctl.get("telefono_malo")
+    base = {"accion": "alta", "nombre": nombre, "telefono": tel, "rol": ctl.get("rol") or "trabajador"}
+    if malo and not tel:
+        _guardar_control(dueno, **base, esperando="datos")
+        _decir(salida, dueno, "Ese número no parece un WhatsApp válido 🤔 Escríbelo con 9 dígitos, por ejemplo *987654321*.")
+        return
+    if not nombre and not tel:
+        _guardar_control(dueno, **base, esperando="datos")
+        _decir(salida, dueno, "Dime el *nombre* y el *número de WhatsApp* de quien quieres agregar, por ejemplo: *Ana 987654321*.")
+        return
+    if not tel:
+        _guardar_control(dueno, **base, esperando="datos")
+        _decir(salida, dueno, f"Para agregar a *{nombre}* necesito su número de WhatsApp (9 dígitos, por ejemplo *987654321*). ¿Cuál es?")
+        return
+    if not nombre:
+        _guardar_control(dueno, **base, esperando="datos")
+        _decir(salida, dueno, "¿Cómo se llama? Escríbeme solo su nombre.")
+        return
+    existente = db.persona_por_id(tel)
+    if existente is not None and existente["rol"] != "cliente":
+        mismo = db.grupo_de(existente) == db.grupo_de(dueno)
+        mudable = db.es_demo(db.grupo_de(existente)) and db.es_demo(db.grupo_de(dueno))  # un jurado que ya probó antes
+        if mismo or not mudable:
+            _limpiar_control(dueno)
+            _decir(salida, dueno, (f"Ese número ya está en tu equipo como *{existente['nombre']}*. No hice cambios." if mismo else
+                                   "Ese número ya pertenece a otro equipo, así que no lo puedo agregar al tuyo."))
+            return
+    if db.nombre_en_grupo(nombre, db.grupo_de(dueno)):
+        _guardar_control(dueno, **{**base, "nombre": None}, esperando="datos")
+        _decir(salida, dueno, f"Ya hay alguien llamado *{nombre}* en tu equipo. ¿Cómo lo distingo? Escríbeme otro nombre "
+               f"(por ejemplo *{nombre} R*).")
+        return
+    _guardar_control(dueno, **base, esperando="confirmar")
+    _decir(salida, dueno, _texto_confirmar_control(base, []))
+
+
+def _limpiar_control(dueno):
+    estado = db.get_estado(dueno["id"])
+    estado.pop("control", None)
+    db.set_estado(dueno["id"], estado)
+
+
+def _ejecutar_alta(salida, dueno, ctl):
+    persona = db.agregar_miembro(ctl["telefono"], ctl["nombre"], ctl["rol"], db.grupo_de(dueno))
+    if persona is None:
+        return "Ese número ya está en el equipo. No hice cambios.", None
+    bienvenida = (onboarding.texto_dueno(persona["nombre"]) if persona["rol"] == "maestro"
+                  else onboarding.texto_empleado(persona["nombre"], dueno["nombre"]))
+    rol = "dueño" if persona["rol"] == "maestro" else "empleado"
+    resultado = f"✅ Agregué a *{persona['nombre']}* como {rol}."
+    try:
+        with db.como("alta_equipo"):
+            salida.enviar(persona["telefono"], bienvenida)
+    except Exception as e:
+        print(f"[ERROR alta equipo] {type(e).__name__}: {e}")
+        resultado += f"\n\n⚠️ Todavía no pude escribirle. Pídele que me escriba *hola* por WhatsApp para activarse"
+        link = onboarding._link_pati()
+        resultado += f": {link}" if link else "."
+    else:
+        resultado += " Le escribí un mensaje de bienvenida."
+    return resultado, persona
+
+
 def _avisar(salida, tel, mensaje, fallidas, quien, botones=None):
     try:
         _enviar_con_botones(salida, tel, mensaje, botones)
@@ -651,7 +799,8 @@ def _avisar(salida, tel, mensaje, fallidas, quien, botones=None):
 
 def _ejecutar_control(salida, dueno, ctl):
     """Hace lo que el dueño confirmó. Si lo pedido ya cambió (tarea completada, etc.) lo dice y no inventa."""
-    a, fallidas = ctl["accion"], []
+    a, fallidas, nuevo_miembro = ctl["accion"], [], None
+    evento_post = {"encuesta": "encuesta", "cancelar": "cancelar"}.get(a)  # para la inducción
     filas = db.tareas_por_ids(ctl.get("ids") or [])
     if a == "encuesta":
         _, enviadas, fallidas = enviar_encuesta_equipo(salida, ctl["pregunta"], ctl["opciones"], ctl.get("tipo", "equipo"),
@@ -666,6 +815,8 @@ def _ejecutar_control(salida, dueno, ctl):
         resultado = "✅ Aviso enviado al equipo."
     elif a == "equipo":
         resultado = _ejecutar_equipo(salida, dueno, ctl, fallidas)
+    elif a == "alta":
+        resultado, nuevo_miembro = _ejecutar_alta(salida, dueno, ctl)
     elif not filas:
         resultado = "Esas tareas ya no están pendientes (se completaron o se cancelaron). No cambié nada."
     elif a == "cancelar":
@@ -681,7 +832,7 @@ def _ejecutar_control(salida, dueno, ctl):
         for f in hechas:
             _avisar(salida, nuevo["telefono"], mensaje_trabajador(
                 nuevo["nombre"], {"actividad": f["actividad"], "detalles": f["detalles"], "horario": f["horario"],
-                                  "vence": f["vence_en"]}, botones=_botones_activos()), fallidas, nuevo["nombre"],
+                                  "vence": f["vence_en"]}, botones=_botones_equipo()), fallidas, nuevo["nombre"],
                     botones=botones_tarea(f["id"], con_mas_tiempo=bool(f["vence_en"])))
             if f["responsable_id"] != dueno["id"]:
                 _avisar(salida, f["resp_telefono"], f"ℹ️ {f['resp_nombre']}, *{f['actividad']}* ahora la hace "
@@ -711,10 +862,15 @@ def _ejecutar_control(salida, dueno, ctl):
         estado.pop("ultimo_lote", None)
     db.set_estado(dueno["id"], estado)
     _decir(salida, dueno, resultado)
+    if nuevo_miembro is not None:  # la guía de bienvenida sigue al «✅ Agregué a…»
+        onboarding.evento(salida, dueno, "equipo", lambda tx, b=None: _decir_ob(salida, dueno, tx, b), nuevo_miembro["nombre"])
+    if evento_post:
+        onboarding.evento(salida, dueno, evento_post, lambda tx, b=None: _decir_ob(salida, dueno, tx, b))
 
 
 ORDENES_LEGIBLES = {"encuesta": "la encuesta", "anuncio": "el aviso", "cancelar": "la cancelación", "reasignar": "el cambio de "
-                    "responsable", "plazo": "el cambio de plazo", "recordar": "el recordatorio", "equipo": "esa orden para el equipo"}
+                    "responsable", "plazo": "el cambio de plazo", "recordar": "el recordatorio", "equipo": "esa orden para el equipo",
+                    "alta": "agregar a esa persona"}
 EXCLUIR_CLAVES = ("sin ", " menos ", "excepto", "excluye", "excluir", "quita", "quitale", "saca", "no le env", "no se la env",
                   "no se lo env", "no le mand", "no se la mand", "no se lo mand", "no incluy", "no lo env", "no la env",
                   "no se envie", "no envies", "no mandes")
@@ -736,7 +892,7 @@ def _ajustar_destinatarios(ctl, t):
     return None
 
 
-def _responder_control(salida, dueno, estado, t):
+def _responder_control(salida, dueno, estado, t, texto=None):
     """Respuesta del dueño a una orden de control pendiente. True si el mensaje era para ella."""
     ctl = estado.get("control")
     if not ctl:
@@ -752,6 +908,12 @@ def _responder_control(salida, dueno, estado, t):
         estado.pop("control")
         db.set_estado(dueno["id"], estado)
         _decir(salida, dueno, "Ok, lo dejé como estaba.")
+        return True
+    if ctl["accion"] == "alta" and ctl["esperando"] == "datos":
+        d = altas.respuesta_datos(texto if texto is not None else t)
+        _alta_siguiente(salida, dueno, {**ctl, "nombre": d["nombre"] or ctl.get("nombre"),
+                                        "telefono": d["telefono"] or ctl.get("telefono"),
+                                        "telefono_malo": d["telefono_crudo"] and not d["telefono"]})
         return True
     if ctl["esperando"] == "confirmar":
         if _es_si(t):
@@ -802,6 +964,28 @@ def _control_nuevo(salida, dueno, texto, t, bloqueado=False):
             _decir(salida, dueno, "Primero responde *SÍ* o *NO* a la propuesta que tengo pendiente, y luego vemos eso.")
         else:
             _proponer_control(salida, dueno, ctl, filas)
+
+    if AGREGAR_GENTE_RE.search(t) and not altas.parse(texto) and len(t) <= 90:
+        _decir(salida, dueno, texto_como_agregar(dueno))
+        return True
+
+    if CODIGO_EQUIPO_RE.match(t):
+        codigo = db.codigo_de_grupo(db.grupo_de(dueno))
+        _decir(salida, dueno, (f"Tu *código de equipo* es *{codigo}* 🔑\nTus empleados lo escriben cuando se registran como "
+                               "empleados (escanean el QR, *probar*, *2*)." if codigo else
+                               "Tu equipo se arma agregando a cada persona: escríbeme *agrega a Ana 987654321*."))
+        return True
+
+    pedido = altas.parse(texto)
+    if pedido is None and _esperando_equipo(dueno):  # la guía dice «agrega a Ana 987654321»: «Ana 987654321» a secas también vale
+        pedido = altas.parse_solo_datos(texto)
+    if pedido is not None:
+        if bloqueado:
+            _decir(salida, dueno, "Primero responde *SÍ* o *NO* a la propuesta que tengo pendiente, y luego lo agregamos.")
+        else:
+            _alta_siguiente(salida, dueno, {"accion": "alta", "nombre": pedido["nombre"], "telefono": pedido["telefono"],
+                                            "rol": pedido["rol"], "telefono_malo": pedido["telefono_crudo"] and not pedido["telefono"]})
+        return True
 
     m = ANUNCIO_RE.match(_sin_tildes(texto.strip()))
     if m:
@@ -1145,6 +1329,7 @@ def _seguimiento_checkin(salida, persona, opcion, enc):
         _notificar_duenos(salida, f"⏳ *{nombre}* dice que necesita más tiempo (check-in del día).")
 
 
+@_en_su_grupo
 def procesar_voto_encuesta(salida, persona, encuesta_id, opcion):
     """Un voto (o un cambio de voto) de alguien del equipo. Solo en la línea central y solo opciones de esa encuesta."""
     enc = db.encuesta(encuesta_id)
@@ -1288,6 +1473,7 @@ def enviar_selector_trabajador(salida, persona, tipo, tareas):
     return True
 
 
+@_en_su_grupo
 def procesar_seleccion(salida, persona, encuesta_id, elegidas):
     """Voto en un selector (cancelar del dueño, o completar / problema / más tiempo de un trabajador).
 
@@ -1435,7 +1621,7 @@ def ejecutar_seguimiento(salida):
                 with db.como("seguimiento_previo"):
                     _enviar_con_botones(
                         salida, tel, f"⏰ En {max(1, round(faltan))} min vence: *{tarea}*"
-                        + ("" if _botones_activos() else "\n✅ *listo* · ⏳ *más tiempo*"),
+                        + ("" if _botones_equipo() else "\n✅ *listo* · ⏳ *más tiempo*"),
                         botones_tarea(t["id"], con_problema=False))
                 db.marcar_seguimiento(t["id"], "rec_previo")
                 hechos.append(("previo", t["id"]))
@@ -1443,7 +1629,7 @@ def ejecutar_seguimiento(salida):
                 with db.como("seguimiento_vencida"):
                     _enviar_con_botones(
                         salida, tel, f"⏳ Ya pasó la hora de *{tarea}* ({etiqueta_plazo(t['vence_en'])}). ¿La hiciste?"
-                        + ("" if _botones_activos() else "\n✅ *listo* · ⚠️ *problema* · ⏳ *más tiempo*"),
+                        + ("" if _botones_equipo() else "\n✅ *listo* · ⚠️ *problema* · ⏳ *más tiempo*"),
                         botones_tarea(t["id"]))
                 db.marcar_seguimiento(t["id"], "rec_previo")
                 db.marcar_seguimiento(t["id"], "rec_vencida_en", ahora_n.isoformat())
@@ -1454,8 +1640,9 @@ def ejecutar_seguimiento(salida):
             elif (t["rec_vencida_en"] and not t["aviso_dueno"]
                   and (ahora_n - datetime.fromisoformat(t["rec_vencida_en"])).total_seconds() / 60 >= cfg["gracia_min"]):
                 if t["resp_rol"] != "maestro":  # el dueño no se avisa a sí mismo
-                    _notificar_duenos(salida, f"🔴 *{quien}* no completó a tiempo: {tarea}\n"
-                                      f"Vencía {etiqueta_plazo(t['vence_en'])}. Ya le avisé.", tipo="seguimiento_escalada")
+                    with db.en_grupo(t["resp_grupo"]):
+                        _notificar_duenos(salida, f"🔴 *{quien}* no completó a tiempo: {tarea}\n"
+                                          f"Vencía {etiqueta_plazo(t['vence_en'])}. Ya le avisé.", tipo="seguimiento_escalada")
                 db.marcar_seguimiento(t["id"], "aviso_dueno")
                 hechos.append(("escalada", t["id"]))
         except Exception as e:  # un fallo de envío no debe frenar al resto; se reintenta el siguiente minuto
@@ -1571,9 +1758,7 @@ def texto_agenda(ini, fin, etiqueta):
 
 def _responder_agenda(salida, persona, t, prop=None):
     ini, fin, etiqueta = _rango_agenda(t, _hoy_naive().date())
-    texto = texto_agenda(ini, fin, etiqueta)
-    if prop:
-        texto += "\n\n(Sigo esperando tu *SÍ* o *NO* para la propuesta anterior.)"
+    texto = texto_agenda(ini, fin, etiqueta) + _sigo_esperando(prop)
     _decir(salida, persona, texto)
 
 
@@ -1595,9 +1780,9 @@ def _responder_estado(salida, dueno, nombre, prop):
     else:
         texto = texto_reporte_estado(nombre) or (
             f"{nombre} no tiene tareas de hoy ni pendientes." if nombre else "No hay tareas de hoy ni pendientes.")
-    if prop:
-        texto += "\n\n(Sigo esperando tu *SÍ* o *NO* para la propuesta anterior.)"
+    texto += _sigo_esperando(prop)
     _decir(salida, dueno, texto)
+    onboarding.evento(salida, dueno, "estado", lambda tx, b=None: _decir_ob(salida, dueno, tx, b))
 
 
 def _avisar_completada(salida, persona, actividad):
@@ -1664,7 +1849,7 @@ def _confirmar(salida, dueno, prop):
             w, t = it["trabajador"], it["tarea"]
             try:
                 with db.como("tarea_enviada"):
-                    _enviar_con_botones(salida, w["telefono"], mensaje_trabajador(w["nombre"], t, botones=_botones_activos()),
+                    _enviar_con_botones(salida, w["telefono"], mensaje_trabajador(w["nombre"], t, botones=_botones_equipo()),
                                         botones_tarea(it["tarea_id"], con_mas_tiempo=bool(t.get("vence"))))
                 enviadas.append(f"{w['nombre']}: {t['actividad']}")
             except Exception as e:
@@ -1676,10 +1861,14 @@ def _confirmar(salida, dueno, prop):
         db.set_estado(dueno["id"], estado)
         texto = ""
         if enviadas:
-            texto += "✅ Envié estas tareas:\n" + "\n".join(f"• {x}" for x in enviadas)
+            quienes = list(dict.fromkeys(x.split(":")[0] for x in enviadas))
+            texto += "✅ Enviado a " + (", ".join(quienes[:-1]) + " y " + quienes[-1] if len(quienes) > 1 else quienes[0])
         if fallidas:
             texto += "\n\n⚠️ Las guardé pero no pude enviar:\n" + "\n".join(f"• {x}" for x in fallidas)
         _decir(salida, dueno, texto.strip())
+        if enviadas:  # la guía de bienvenida (paso 2 → 3) se da por cumplida cuando la tarea de verdad salió
+            onboarding.evento(salida, dueno, "tarea", lambda tx, b=None: _decir_ob(salida, dueno, tx, b), quienes[0],
+                              plazo=any(it["tarea"].get("vence") for it in res["items"]))
     elif res["tipo"] == "recordatorio":
         _decir(salida, dueno, f"✅ Recordatorio guardado. Lo enviaré a {d['cliente']} el {d['fecha_hora']}.")
     else:
@@ -1749,12 +1938,30 @@ def _aplicar_plazo(salida, persona, tarea_id, actividad, iso):
 MINUTOS_BOTON = {"15": "15 min", "30": "30 min", "60": "1 hora"}
 
 
+def _confirmar_con_boton(salida, dueno, si):
+    """El dueño tocó ✅ Sí o ❌ No: es lo mismo que escribirlo, pero solo si todavía hay algo por confirmar."""
+    estado = db.get_estado(dueno["id"])
+    if not (estado.get("propuesta") or estado.get("control")):
+        _decir(salida, dueno, "Esa confirmación ya no está pendiente.")
+        return
+    procesar(salida, dueno, "sí" if si else "no")
+
+
+@_en_su_grupo
 def procesar_boton(salida, persona, boton):
     """Un toque en un botón de WhatsApp ("listo:12", "problema:12", "mas:12", "plazo:12:30"). Solo sobre tareas DE ESA persona.
 
     Cada id lleva el número de la tarea, así no hay que preguntar "¿cuál?". Si la tarea ya no está abierta (se tocó dos
     veces, o la cancelaron) se dice y no se hace nada.
     """
+    if str(boton).startswith("ob:"):  # botones de la bienvenida y de la inducción (solo el dueño, solo por la línea central)
+        if _linea(salida) == "central" and persona["rol"] == "maestro":
+            onboarding.boton(salida, persona, str(boton), lambda tx, b=None: _decir_ob(salida, persona, tx, b))
+        return
+    if str(boton) in ("si:0", "no:0"):  # confirmación del dueño; en cualquier otro caso se ignora
+        if _linea(salida) == "central" and persona["rol"] == "maestro":
+            _confirmar_con_boton(salida, persona, str(boton) == "si:0")
+        return
     if _linea(salida) != "central" or not _es_asignable(persona):
         return
     partes = str(boton).split(":")
@@ -1795,15 +2002,114 @@ SALUDOS = {"hola", "holi", "holaa", "hello", "hey", "buenas", "buen dia", "bueno
 SOBRE_TAREAS_RE = re.compile(r"\b(tareas?|pendientes?|asignad[oa]s?|encargos?)\b")  # texto sin tildes
 
 
+PALABRAS_RELLENO_NUMEROS = {"ya", "termine", "terminada", "terminadas", "terminado", "terminados", "listo", "lista", "listas", "listos",
+                            "hice", "hecho", "hecha", "hechas", "la", "las", "el", "lo", "los", "tarea", "tareas", "numero", "numeros",
+                            "y", "e", "son", "fueron", "solo", "solamente", "completa", "complete", "completadas", "completada",
+                            "acabe", "acabo", "con", "de", "del", "al", "numero", "no", "ok", "por", "favor", "pues", "ahora"}
+
+
 def _numeros_elegidos(texto, n):
     """"1", "1 y 3", "1,3", "todas" -> [1, 3] (números válidos de una lista de n). None si no se entiende."""
     t = norm(texto)
     if t in {"todas", "todo", "todos", "las dos", "los dos", "ambas", "ambos"}:
         return list(range(1, n + 1))
-    if not re.fullmatch(r"[\d\sy]+", t):
-        return None
+    palabras = re.findall(r"[a-z]+", t)
+    if not re.fullmatch(r"[\d\sy,]+", t):
+        # frase natural: "ya terminé la tarea 1 y 2", "hice la 1 y la 3"; solo se acepta si lo demás son palabras de relleno
+        if not re.search(r"\d", t) or any(w not in PALABRAS_RELLENO_NUMEROS for w in palabras):
+            if re.search(r"(todas|todos)", t) and all(w in PALABRAS_RELLENO_NUMEROS | {"todas", "todos"} for w in palabras):
+                return list(range(1, n + 1))
+            return None
     nums = sorted({int(x) for x in re.findall(r"\d+", t)})
     return nums if nums and all(1 <= x <= n for x in nums) else None
+
+
+MAX_IA_TRABAJADOR_HORA = 20  # tope de mensajes por trabajador y hora que se mandan a la IA (cuida el cupo)
+
+
+def _entender_trabajador(salida, persona, texto, t, estado):
+    """Lenguaje natural con el trabajador: la IA dice qué quiere hacer con SUS tareas y el sistema lo ejecuta.
+
+    Devuelve True si el mensaje quedó resuelto; False si hay que pasarlo al dueño (o no se pudo usar la IA).
+    Solo toca tareas de esa persona y no inventa nada: lo que no está claro se pregunta o se le pasa al dueño.
+    """
+    if _linea(salida) != "central" or t in TRIVIALES or len(t) <= 2 or not any(c.isalpha() for c in t):
+        return False
+    pid, nombre = persona["id"], persona["nombre"]
+    ahora_n = _hoy_naive()
+    recientes = [x for x in estado.get("ia_msgs", []) if (ahora_n - datetime.fromisoformat(x)).total_seconds() < 3600]
+    if len(recientes) >= MAX_IA_TRABAJADOR_HORA:
+        return False
+    estado["ia_msgs"] = recientes + [ahora_n.isoformat()]
+    db.set_estado(pid, estado)
+    abiertas = [x for x in db.tareas_pendientes(pid) if x["estado"] == "pendiente"]
+    lista = [{"n": i, "actividad": x["actividad"], "vence": etiqueta_plazo(x["vence_en"]) if x["vence_en"] else None}
+             for i, x in enumerate(abiertas, 1)]
+    try:
+        r = ia.interpretar_trabajador(texto, nombre, lista, db.historial(pid, n=4, horas=2), negocio.config())
+    except ia.GeminiError as e:
+        print(f"[IA trabajador] {e}")
+        return False
+    except Exception as e:
+        print(f"[ERROR IA trabajador] {type(e).__name__}: {e}")
+        return False
+    elegidas = [abiertas[n - 1] for n in r["tareas"]]
+    accion = r["accion"]
+
+    def cual(que):
+        """Hay varias tareas y no se sabe a cuál se refiere: se pregunta con el selector de siempre."""
+        if que == "completar":
+            db.set_estado(pid, {"esperando": "cual_tarea", "tareas": _resumen_ids(abiertas)})
+            if not enviar_selector_trabajador(salida, persona, "selector_completar", abiertas):
+                _decir(salida, persona, f"¿Cuál terminaste?\n{lista_tareas(abiertas)}\nResponde con el número (o *1 y 3*).")
+        elif que == "problema":
+            db.set_estado(pid, {"esperando": "cual_incidencia", "tareas": _resumen_ids(abiertas)})
+            if not enviar_selector_trabajador(salida, persona, "selector_problema", abiertas):
+                _decir(salida, persona, f"¿Con cuál tienes el problema?\n{lista_tareas(abiertas)}\nResponde con el número.")
+        else:
+            db.set_estado(pid, {"esperando": "cual_plazo", "tareas": _resumen_ids(abiertas)})
+            if not enviar_selector_trabajador(salida, persona, "selector_mas", abiertas):
+                _decir(salida, persona, f"¿Para cuál necesitas más tiempo?\n{lista_tareas(abiertas)}\nResponde con el número.")
+
+    if accion in ("completar", "problema", "mas_tiempo"):
+        if not abiertas:
+            _decir(salida, persona, f"No tienes tareas pendientes, {nombre} 🎉")
+            return True
+        objetivo = elegidas or (abiertas if len(abiertas) == 1 else [])
+        if accion == "completar":
+            if not objetivo:
+                cual("completar")
+            else:
+                _marcar_listas(salida, persona, [{"id": x["id"], "actividad": x["actividad"]} for x in objetivo])
+            return True
+        if len(objetivo) != 1:
+            cual(accion)
+            return True
+        tarea = objetivo[0]
+        if accion == "problema":
+            if r["detalle"]:
+                if db.incidencia_tarea(tarea["id"], r["detalle"], pid):
+                    _decir(salida, persona, f"Anotado, le aviso al dueño: *{tarea['actividad']}*.")
+                    _notificar_duenos(salida, f"⚠️ *Incidencia reportada*\n{nombre}: {tarea['actividad']}\nDetalle: {r['detalle']}")
+                else:
+                    _decir(salida, persona, "Esa tarea ya no está abierta.")
+            else:
+                db.set_estado(pid, {"esperando": "detalle_incidencia", "tarea_id": tarea["id"], "actividad": tarea["actividad"]})
+                _decir(salida, persona, f"¿Qué pasó con *{tarea['actividad']}*?")
+            return True
+        nuevo = _parse_plazo(r["plazo"], ahora_n) if r["plazo"] else None
+        if nuevo is None:
+            _pedir_plazo(salida, persona, {"id": tarea["id"], "actividad": tarea["actividad"]})
+        else:
+            _aplicar_plazo(salida, persona, tarea["id"], tarea["actividad"], nuevo.strftime("%Y-%m-%d %H:%M"))
+        return True
+    if accion == "ver_tareas":
+        _decir(salida, persona, f"📋 Tus pendientes:\n{lista_tareas(abiertas)}" if abiertas else "No tienes tareas pendientes 🎉")
+        return True
+    if accion == "charla" and r["respuesta"]:
+        _decir(salida, persona, r["respuesta"])
+        return True
+    return False
 
 
 def _pasar_al_dueno(salida, persona, texto, t, estado):
@@ -1832,6 +2138,9 @@ def flujo_trabajador(salida, persona, texto):
     t = norm(texto)
     estado = db.get_estado(pid)
     esperando = estado.get("esperando")
+    if onboarding.PIDE_TUTORIAL.match(t) and not esperando:
+        onboarding.iniciar(salida, persona, lambda tx, b=None: _decir_ob(salida, persona, tx, b), prueba=db.es_demo(db.grupo_de(persona)))
+        return
 
     def limpiar():
         db.set_estado(pid, {})
@@ -2012,8 +2321,10 @@ def flujo_trabajador(salida, persona, texto):
         _decir(salida, persona, f"📋 Tus pendientes:\n{lista_tareas(tareas)}" if tareas else "No tienes tareas pendientes 🎉")
         return
 
-    # Todo lo demás (pedidos, dudas, "me pueden reasignar...") Pati no lo resuelve: se lo pasa al dueño
-    _pasar_al_dueno(salida, persona, texto, t, estado)
+    # Todo lo demás: primero se intenta entender con IA ("ya terminé lo del quirófano", "me demoro 20 min"...);
+    # lo que sigue sin resolverse (pedidos, dudas, "me pueden reasignar...") se le pasa al dueño
+    if not _entender_trabajador(salida, persona, texto, t, estado):
+        _pasar_al_dueno(salida, persona, texto, t, estado)
 
 
 # ── Flujo del cliente ─────────────────────────────────────────────────────────
@@ -2599,8 +2910,32 @@ TEXTO_PROSPECTO = (
 _prospectos = {}  # número -> última vez que se le respondió (solo en memoria)
 
 
-def atender_prospecto(salida, ident):
-    """Un número no registrado escribe a la línea central: una sola respuesta informativa por hora."""
+BORRAR_DATOS_RE = re.compile(r"\b(borra|borrame|borren|borrar|elimina|eliminame|eliminen|eliminar|quita|quitame|quiten)\b.{0,25}"
+                             r"\b(datos|informacion|cuenta|registro)\b|\bno quiero (utilizarte|usarte|seguir usando)\b")
+
+
+def _pedido_borrar_datos(salida, persona):
+    """Pedir que borren sus datos NO se resuelve solo ni con IA: Pati no promete lo que no hace; avisa a una persona."""
+    _decir(salida, persona, f"Entendido, {persona['nombre']}. Le aviso al equipo de PatiCare para que borren tus datos y te "
+           "confirmen cuando esté hecho. Hasta entonces tus datos siguen guardados, y puedes escribirme si cambias de idea.")
+    with db.en_grupo(""):  # quien administra PatiCare está en el equipo real, aunque quien pide sea del equipo de prueba
+        admins = db.personas_con_extra("admin") or db.duenos()
+    for a in admins:
+        if a["id"] == persona["id"]:
+            continue
+        try:
+            with db.como("aviso_al_dueno"):
+                salida.enviar(a["telefono"], f"🗑️ *{persona['nombre']}* (+{persona['telefono']}) pidió que se borren sus datos. "
+                              "Pati le dijo que se lo avisaba a una persona del equipo.")
+        except Exception as e:
+            print(f"[ERROR aviso de borrado] {type(e).__name__}: {e}")
+
+
+def atender_prospecto(salida, ident, texto="", lid=None):
+    """Un número no registrado escribe a la línea central: si pide probar a Pati, entra al registro del equipo de prueba;
+    si no, una sola respuesta informativa por hora."""
+    if texto and registro.atender(salida, ident, lid, texto):
+        return
     ahora_s = time.time()
     if ahora_s - _prospectos.get(ident, 0) < 3600:
         return
@@ -2615,6 +2950,7 @@ def _texto_numero_interno(neg):
             f"Para consultas o citas escríbenos {donde}.")
 
 
+@_en_su_grupo
 def procesar(salida, persona, texto):
     """Atiende un mensaje de una persona registrada. Lo que hace depende de la LÍNEA por la que llegó.
 
@@ -2628,8 +2964,15 @@ def procesar(salida, persona, texto):
         flujo_cliente(salida, persona, texto)
         return
     if persona["rol"] == "cliente":
+        if registro.atender(salida, persona["telefono"], persona["lid"], texto):
+            return
         if db.respuestas_recientes(persona["id"], 60, "central") < 3:  # sin alertas: solo evita insistir
             _decir(salida, persona, _texto_numero_interno(negocio.config()))
+        return
+    if registro.procesar_admin(salida, persona, texto):
+        return
+    if persona["rol"] in ("maestro", "trabajador") and BORRAR_DATOS_RE.search(norm(texto)):
+        _pedido_borrar_datos(salida, persona)
         return
     db.log_mensaje(persona["id"], "usuario", texto, "central")
     if persona["rol"] == "maestro":

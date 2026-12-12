@@ -381,7 +381,7 @@ class TestPlazosEnTareas(Base):
         self.llm.poner(tareas("nueva", ("Mafer", "Limpiar", None, "para las 5")))
         self.llm.cola[0]["datos"]["tareas"][0]["vence"] = "2030-01-07 17:00"
         self.dice(self.dueno, "mafer limpia para las 5")
-        self.assertIn("1. Mafer: Limpiar (⏰ hoy 17:00)", self.ultima)
+        self.assertIn("Mafer: Limpiar (⏰ hoy 17:00)", self.ultima)
         self.dice(self.dueno, "sí")
         self.assertEqual(self.fila(1)["vence_en"], "2030-01-07 17:00")
         self.assertIn("⏰ hoy 17:00", self.avisos_a(MAFER)[0])

@@ -153,7 +153,7 @@ class TestDueno(Base):
         self.assertEqual({(x["responsable_id"], x["actividad"]) for x in t},
                          {(self.ashly["id"], "Bañar al perro"), (self.mafer["id"], "Limpiar el quirófano")})
         self.assertEqual({tel for tel, _ in self.s.enviados}, {"51900000002", "51900000003"})
-        self.assertIn("Envié estas tareas", self.s.ultima)
+        self.assertIn("Enviado a", self.s.ultima)
 
     def test_correccion_no_duplica(self):
         self.llm.poner(tareas("nueva", ("Ashly", "Bañar al perro", None, "dentro de 2 min"),
@@ -194,7 +194,7 @@ class TestDueno(Base):
                 self.dueno_dice("ashly baña al perro")
                 self.dueno_dice(frase)
                 self.assertEqual(self.filas("tareas")[-1]["actividad"], "Bañar al perro")
-                self.assertIn("Envié estas tareas", self.s.ultima)
+                self.assertIn("Enviado a", self.s.ultima)
                 db.set_estado(self.dueno["id"], {})
 
     def test_si_pero_con_cambio_no_confirma(self):
@@ -1121,6 +1121,28 @@ class TestAyuda(Base):
                          {"A": "completada", "B": "pendiente", "C": "completada"})
         self.assertEqual(len([e for e in self.filas("eventos") if e["tipo"] == "completada"]), 2)
 
+    def test_varias_con_frase_natural(self):
+        for n in ("A", "B", "C"):
+            db.crear_tarea(self.mafer["id"], n, None, None)
+        self.dice(self.mafer, "listo")
+        self.dice(self.mafer, "ya terminé la tarea 1 y 2")
+        self.assertEqual({t["actividad"]: t["estado"] for t in self.filas("tareas")},
+                         {"A": "completada", "B": "completada", "C": "pendiente"})
+
+    def test_frase_natural_con_todas(self):
+        for n in ("A", "B"):
+            db.crear_tarea(self.mafer["id"], n, None, None)
+        self.dice(self.mafer, "listo")
+        self.dice(self.mafer, "ya terminé todas")
+        self.assertEqual({t["estado"] for t in self.filas("tareas")}, {"completada"})
+
+    def test_frase_con_numero_fuera_de_la_lista_no_completa_nada(self):
+        for n in ("A", "B"):
+            db.crear_tarea(self.mafer["id"], n, None, None)
+        self.dice(self.mafer, "listo")
+        self.dice(self.mafer, "ya terminé la tarea 1 y 5")
+        self.assertEqual({t["estado"] for t in self.filas("tareas")}, {"pendiente"})
+
     def test_completa_todas(self):
         for n in ("A", "B"):
             db.crear_tarea(self.mafer["id"], n, None, None)
@@ -1213,6 +1235,30 @@ class TestBase(Base):
     def test_ids_distintos_pasan(self):
         self.assertTrue(db.registrar_mensaje_id("A"))
         self.assertTrue(db.registrar_mensaje_id("B"))
+
+
+class TestResumenSinRepetir(unittest.TestCase):
+    """El resumen de la propuesta no repite entre paréntesis lo que la actividad ya dice."""
+
+    def _prop(self, actividad, horario=None, detalles=None):
+        return {"tipo": "tareas", "datos": {"tareas": [
+            {"responsable": "Ashly", "actividad": actividad, "horario": horario, "vence": None, "detalles": detalles}]}}
+
+    def test_no_repite_el_horario_que_ya_esta_en_la_actividad(self):
+        txt = logica.resumen_propuesta(self._prop("Llegar rápido a casa", horario="rápido"))
+        self.assertEqual(txt, "📋 Ashly: Llegar rápido a casa")
+
+    def test_no_repite_aunque_cambien_mayusculas_o_tildes(self):
+        txt = logica.resumen_propuesta(self._prop("Llegar RAPIDO a casa", horario="rápido"))
+        self.assertNotIn("(", txt)
+
+    def test_si_el_horario_aporta_algo_se_conserva(self):
+        txt = logica.resumen_propuesta(self._prop("Limpiar el quirófano", horario="en la tarde"))
+        self.assertEqual(txt, "📋 Ashly: Limpiar el quirófano (en la tarde)")
+
+    def test_los_detalles_nuevos_se_conservan(self):
+        txt = logica.resumen_propuesta(self._prop("Llamar al proveedor", detalles="pedir factura"))
+        self.assertIn("(pedir factura)", txt)
 
 
 if __name__ == "__main__":

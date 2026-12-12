@@ -20,7 +20,7 @@ from datetime import datetime
 
 from apscheduler.schedulers.background import BackgroundScheduler
 from neonize.client import NewClient
-from neonize.events import ConnectedEv, MessageEv, PairStatusEv
+from neonize.events import ConnectedEv, MessageEv, PairStatusEv, ReceiptEv
 from neonize.ext.interactive_message import ButtonMessage
 from neonize.utils import build_jid
 from neonize.utils.enum import VoteType
@@ -119,6 +119,21 @@ def _mensaje_botones(texto, botones):
     return m
 
 
+def _jid(telefono):
+    """Dirección para escribirle a alguien por iniciativa de Pati. WhatsApp ya identifica a las personas por su ID interno (LID):
+    si lo conocemos, se usa ese (con el teléfono los mensajes iniciados por Pati no llegaban); si no, el teléfono."""
+    try:
+        p = db.persona_por_id(telefono)
+        if p and p["lid"]:
+            return build_jid(p["lid"], "lid")
+        lid = db.lid_de_solicitud(telefono)  # alguien que aún se está registrando
+        if lid:
+            return build_jid(lid, "lid")
+    except Exception as e:
+        print(f"[JID] no se pudo buscar el LID ({type(e).__name__}); se usa el teléfono")
+    return build_jid(telefono)
+
+
 def responder(cliente, texto, msg, botones=None):
     """Responde citando el mensaje recibido, por la misma línea por la que llegó (con botones va como mensaje nuevo)."""
     if botones:
@@ -146,6 +161,18 @@ def enviar(cliente, jid, texto, botones=None):
     return resp
 
 
+STICKERS_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "stickers")
+
+
+def enviar_sticker(cliente, jid, nombre):
+    """Sticker de Pati (stickers/<nombre>.webp). Si falta el archivo o falla el envío, simplemente no se manda."""
+    ruta = os.path.join(STICKERS_DIR, f"{nombre}.webp")
+    if not os.path.exists(ruta):
+        return None
+    resp = cliente.send_sticker(jid, ruta)
+    return _recordar(resp)  # imprescindible: así Pati no confunde su propio sticker con una persona escribiendo
+
+
 def _linea_clientes():
     """Los mensajes para clientes salen por la línea corporativa; si no existe, por la central."""
     return corporativa if corporativa is not None else central
@@ -163,10 +190,13 @@ class SalidaWA:
         responder(self.cliente, texto, self.msg, botones)
 
     def enviar(self, telefono, texto, botones=None):
-        enviar(central, build_jid(telefono), texto, botones)  # los avisos internos siempre van por la línea central
+        enviar(central, _jid(telefono), texto, botones)  # los avisos internos siempre van por la línea central
+
+    def sticker(self, telefono, nombre):
+        enviar_sticker(central, _jid(telefono), nombre)
 
     def enviar_encuesta(self, telefono, pregunta, opciones, multiple=False):
-        return enviar_encuesta(central, build_jid(telefono), pregunta, opciones, multiple)
+        return enviar_encuesta(central, _jid(telefono), pregunta, opciones, multiple)
 
 
 # ── Scheduler: resumen diario, recordatorios y citas ─────────────────────────
@@ -180,7 +210,7 @@ def resumen_diario_job():
     for dueno in db.duenos():
         try:
             with db.como("resumen_diario"):
-                enviar(central, build_jid(dueno["telefono"]), texto)
+                enviar(central, _jid(dueno["telefono"]), texto)
             enviados += 1
             print(f"[RESUMEN] Enviado a {dueno['nombre']}")
         except Exception as e:
@@ -197,7 +227,7 @@ def reporte_estado_job():
     for dueno in db.duenos():
         try:
             with db.como("reporte_estado"):
-                enviar(central, build_jid(dueno["telefono"]), texto)
+                enviar(central, _jid(dueno["telefono"]), texto)
             print(f"[REPORTE] Enviado a {dueno['nombre']}")
         except Exception as e:
             print(f"[ERROR reporte] {e}")
@@ -208,10 +238,10 @@ class SalidaJob:
     linea = "central"
 
     def enviar(self, telefono, texto, botones=None):
-        enviar(central, build_jid(telefono), texto, botones)
+        enviar(central, _jid(telefono), texto, botones)
 
     def enviar_encuesta(self, telefono, pregunta, opciones, multiple=False):
-        return enviar_encuesta(central, build_jid(telefono), pregunta, opciones, multiple)
+        return enviar_encuesta(central, _jid(telefono), pregunta, opciones, multiple)
 
 
 def encuestas_job():
@@ -250,7 +280,7 @@ def enviar_recordatorios_job():
     for rec in db.recordatorios_pendientes():
         try:
             with db.como("recordatorio_cliente"):
-                enviar(_linea_clientes(), build_jid(rec["telefono"]), rec["mensaje"])
+                enviar(_linea_clientes(), _jid(rec["telefono"]), rec["mensaje"])
             db.marcar_recordatorio_enviado(rec["id"])
             print(f"[RECORDATORIO] Enviado a {rec['cliente']} ({rec['telefono']})")
         except Exception as e:
@@ -266,7 +296,7 @@ def enviar_citas_job():
         if 0 < horas_antes <= 24:
             try:
                 with db.como("recordatorio_cita"):
-                    enviar(_linea_clientes(), build_jid(cita["telefono"]), logica.mensaje_recordatorio_cita(cita))
+                    enviar(_linea_clientes(), _jid(cita["telefono"]), logica.mensaje_recordatorio_cita(cita))
                 db.marcar_cita_recordatorio_enviado(cita["id"])
                 print(f"[CITA RECORDATORIO] Enviado a {cita['cliente_nombre']} ({cita['telefono']})")
             except Exception as e:
@@ -278,7 +308,7 @@ def avisar_duenos(texto):
     for dueno in db.duenos():
         try:
             with db.como("aviso_al_dueno"):
-                enviar(central, build_jid(dueno["telefono"]), texto)
+                enviar(central, _jid(dueno["telefono"]), texto)
         except Exception as e:
             print(f"[ERROR aviso al dueño] {type(e).__name__}: {e}")
 
@@ -288,7 +318,7 @@ def avisos_job():
     for aviso in db.avisos_pendientes():
         try:
             with db.como("aviso_manual"):
-                enviar(central, build_jid(aviso["telefono"]), aviso["texto"])
+                enviar(central, _jid(aviso["telefono"]), aviso["texto"])
             db.marcar_aviso_enviado(aviso["id"])
             print(f"[AVISO] Enviado a {aviso['telefono']}")
         except Exception as e:
@@ -381,6 +411,51 @@ def _id_encuesta_votada(msg):
     except Exception:
         pass
     return None
+
+
+MAX_AUDIO_SEG = 120  # audios más largos se piden más cortos (cuida el cupo de la IA y la espera)
+
+
+def _audio_de(msg):
+    """La nota de voz (audioMessage) del mensaje, o None si no es un audio."""
+    try:
+        if msg.Message.HasField("audioMessage"):
+            return msg.Message.audioMessage
+    except Exception:
+        pass
+    return None
+
+
+def _procesar_audio(c, msg, audio, persona, salida, linea):
+    """Nota de voz → texto (Gemini) → el mismo flujo que si la persona lo hubiera escrito. Solo en la línea central."""
+    if linea != "central":
+        _bitacora(linea, persona["nombre"], "AUDIO", "ignorado: en la línea del negocio solo se leen textos")
+        return
+    seg = int(getattr(audio, "seconds", 0) or 0)
+    if seg > MAX_AUDIO_SEG:
+        _bitacora(linea, persona["nombre"], "AUDIO", f"{seg}s: demasiado largo")
+        salida.responder(f"🎙️ Tu audio dura {seg} segundos y puedo escuchar hasta {MAX_AUDIO_SEG // 60} minutos. ¿Me lo mandas más corto?")
+        return
+    try:
+        datos = c.download_any(msg.Message)
+        with db.en_grupo(db.grupo_de(persona)):  # solo los nombres de su propio equipo
+            nombres = [p["nombre"] for p in db.asignables()] + [d["nombre"] for d in db.duenos()]
+        texto = ia.transcribir_audio(datos, getattr(audio, "mimetype", "audio/ogg"), sorted(set(nombres)))
+    except ia.GeminiError as e:
+        _bitacora(linea, persona["nombre"], "AUDIO", f"{seg}s: error de IA ({e.kind})")
+        salida.responder(e.mensaje_usuario)
+        return
+    except Exception as e:
+        _bitacora(linea, persona["nombre"], "AUDIO", f"{seg}s: no pude descargarlo ({type(e).__name__})")
+        salida.responder("🎙️ No pude escuchar ese audio. ¿Me lo mandas de nuevo o lo escribes?")
+        return
+    if not texto:
+        _bitacora(linea, persona["nombre"], "AUDIO", f"{seg}s: no se entendió")
+        salida.responder("🎙️ No te entendí bien el audio 🙈. ¿Puedes repetirlo o escribirlo?")
+        return
+    _bitacora(linea, persona["nombre"], "AUDIO", f"{seg}s → {len(texto)} caracteres")
+    salida.responder(f"🎙️ «{texto}»")  # así la persona comprueba que se entendió bien
+    logica.procesar(salida, persona, texto)
 
 
 def _descifrar_voto(c, msg):
@@ -485,7 +560,8 @@ def al_recibir(linea, c, msg):
         boton = _boton_por_cita(msg, texto)  # el toque llegó como texto citando un mensaje con botones
         via_boton = "texto citado"
     voto = _id_encuesta_votada(msg)
-    if not texto and not boton and not voto:
+    audio = None if (texto or boton or voto) else _audio_de(msg)
+    if not texto and not boton and not voto and audio is None:
         try:
             _bitacora(linea, "?", "SIN TEXTO", f"campos: {[f.name for f, _ in msg.Message.ListFields()]}")
         except Exception:
@@ -511,7 +587,10 @@ def al_recibir(linea, c, msg):
         return  # un voto de alguien no registrado no merece respuesta
     if persona is None:
         if linea == "central":
-            logica.atender_prospecto(salida, alterno or ident)  # número no registrado en la línea interna
+            if not db.registrar_mensaje_id(f"{linea}:{msg.Info.ID}"):
+                return  # reentrega del mismo mensaje
+            # número no registrado en la línea interna: informa, o lo registra si pide probar a Pati (equipo de prueba)
+            logica.atender_prospecto(salida, alterno or ident, texto, ident if alterno else None)
             return
         persona = logica.registrar_desconocido(alterno or ident, ident if alterno else None, msg.Info.Pushname)
         if persona is None:
@@ -522,6 +601,8 @@ def al_recibir(linea, c, msg):
     try:
         if voto:
             _procesar_voto(c, msg, persona, salida, voto, linea)
+        elif audio is not None:
+            _procesar_audio(c, msg, audio, persona, salida, linea)
         elif boton:
             try:
                 campos = [f.name for f, _ in msg.Message.ListFields()]
@@ -547,6 +628,15 @@ def registrar_eventos(linea, cliente):
     @cliente.event(PairStatusEv)
     def al_vincular(_, ev):
         print(f"🔗 Línea {linea.upper()} vinculada como {ev.ID.User}")
+
+    @cliente.event(ReceiptEv)
+    def al_recibo(_, ev):
+        """Anota si WhatsApp entregó/leyó nuestros mensajes (solo últimos 4 dígitos, sin contenido)."""
+        try:
+            quien = str(ev.MessageSource.Chat.User)[-4:]
+            print(f"[RECIBO] {linea} -> ...{quien}: tipo {ev.Type} ({len(ev.MessageIDs)} msj)")
+        except Exception as e:
+            print(f"[RECIBO] no se pudo leer ({type(e).__name__})")
 
     @cliente.event(MessageEv)
     def al_mensaje(c, msg):

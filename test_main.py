@@ -13,6 +13,7 @@ from unittest import mock
 from neonize.utils import build_jid
 
 import db
+import ia
 import logica
 import negocio
 
@@ -598,6 +599,103 @@ class TestRegistroDeEnvios(Base):
         with self.assertRaises(RuntimeError):
             main.enviar(cliente, build_jid("51900000003"), "hola")
         self.assertEqual(self.filas("envios"), [])
+
+
+def con_audio(segundos=12, mime="audio/ogg; codecs=opus", **kw):
+    """Mensaje de WhatsApp que trae una nota de voz en vez de texto."""
+    m = fake_msg(texto="", **kw)
+    m.Message = SimpleNamespace(conversation="", extendedTextMessage=SimpleNamespace(text=""),
+                                HasField=lambda campo: campo == "audioMessage",
+                                audioMessage=SimpleNamespace(seconds=segundos, mimetype=mime))
+    return m
+
+
+class ClienteConAudio:
+    def __init__(self, datos=b"OGG-AUDIO", falla=False):
+        self.datos, self.falla, self.descargas = datos, falla, 0
+
+    def download_any(self, message):
+        self.descargas += 1
+        if self.falla:
+            raise RuntimeError("sin red")
+        return self.datos
+
+
+class BaseAudio(Base):
+    def setUp(self):
+        super().setUp()
+        self.resp = mock.patch.object(main, "responder")
+        self.responder = self.resp.start()
+        self.addCleanup(self.resp.stop)
+
+    def dicho(self):
+        return [c.args[1] for c in self.responder.call_args_list]
+
+
+class TestAudioEntrante(BaseAudio):
+    def audio(self, cliente=None, linea="central", **kw):
+        cliente = cliente or ClienteConAudio()
+        with mock.patch.object(ia, "transcribir_audio", return_value=kw.pop("texto", "Mafer limpia el quirófano")) as t:
+            main.al_recibir(linea, cliente, con_audio(**kw))
+        return cliente, t
+
+    def test_el_audio_se_transcribe_y_entra_al_flujo_de_texto(self):
+        cliente, t = self.audio()
+        self.assertEqual(cliente.descargas, 1)
+        self.assertEqual(self.dicho(), ["🎙️ «Mafer limpia el quirófano»"])
+        self.p_procesar.assert_called_once()
+        self.assertEqual(self.p_procesar.call_args[0][2], "Mafer limpia el quirófano")
+        self.assertEqual(self.p_procesar.call_args[0][1]["nombre"], "Andrés")
+
+    def test_se_pasan_los_nombres_del_equipo_para_escribirlos_bien(self):
+        _, t = self.audio()
+        self.assertIn("Mafer", t.call_args[0][2])
+        self.assertEqual(t.call_args[0][1], "audio/ogg; codecs=opus")
+
+    def test_un_audio_muy_largo_se_pide_mas_corto(self):
+        cliente, t = self.audio(segundos=main.MAX_AUDIO_SEG + 30)
+        t.assert_not_called()
+        self.assertEqual(cliente.descargas, 0)
+        self.assertIn("más corto", self.dicho()[0])
+        self.p_procesar.assert_not_called()
+
+    def test_si_no_se_entiende_nada_se_pide_repetir(self):
+        self.audio(texto="")
+        self.assertIn("No te entendí", self.dicho()[0])
+        self.p_procesar.assert_not_called()
+
+    def test_si_falla_la_ia_se_avisa_con_su_mensaje(self):
+        with mock.patch.object(ia, "transcribir_audio", side_effect=ia.GeminiError("cuota", "429")):
+            main.al_recibir("central", ClienteConAudio(), con_audio())
+        self.assertEqual(self.dicho(), [ia.MENSAJES_USUARIO["cuota"]])
+        self.p_procesar.assert_not_called()
+
+    def test_si_no_se_puede_descargar_se_avisa(self):
+        cliente, t = self.audio(cliente=ClienteConAudio(falla=True))
+        t.assert_not_called()
+        self.assertIn("No pude escuchar", self.dicho()[0])
+
+    def test_en_la_linea_del_negocio_no_se_transcribe(self):
+        cliente, t = self.audio(linea="corporativa")
+        t.assert_not_called()
+        self.assertEqual(cliente.descargas, 0)
+        self.p_procesar.assert_not_called()
+
+    def test_un_numero_no_registrado_no_se_transcribe(self):
+        cliente, t = self.audio(ident="51911111111")
+        t.assert_not_called()
+        self.assertEqual(cliente.descargas, 0)
+
+    def test_un_audio_repetido_no_se_procesa_dos_veces(self):
+        c = ClienteConAudio()
+        with mock.patch.object(ia, "transcribir_audio", return_value="hola") as t:
+            main.al_recibir("central", c, con_audio(id="DUP"))
+            main.al_recibir("central", c, con_audio(id="DUP"))
+        self.assertEqual(t.call_count, 1)
+
+    def test_los_textos_siguen_funcionando_igual(self):
+        main.al_recibir("central", ClienteConAudio(), fake_msg(texto="hola"))
+        self.p_procesar.assert_called_once()
 
 
 class TestAvisosPendientes(Base):

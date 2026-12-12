@@ -73,7 +73,7 @@ class TestTarea(BaseEnc):
 
     def test_sin_plazo(self):
         self.dice(self.dueno, ".tarea ashly: atender la caja")
-        self.assertIn("1. Ashly: Atender la caja", self.ultima)
+        self.assertIn("Ashly: Atender la caja", self.ultima)
         self.assertNotIn("⏰", self.ultima)
 
     def test_todos(self):

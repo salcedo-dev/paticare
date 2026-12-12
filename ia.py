@@ -114,12 +114,15 @@ def resumen_uso():
     return "\n".join(lineas)
 
 
-def _llamar(sistema, contexto, temperatura):
-    """Prueba cada modelo de MODELOS hasta que uno responda; si todos fallan, lanza el último error."""
+def _llamar(sistema, contexto, temperatura, adjuntos=None):
+    """Prueba cada modelo de MODELOS hasta que uno responda; si todos fallan, lanza el último error.
+
+    `adjuntos`: partes extra del mensaje (por ejemplo un audio en `inlineData`).
+    """
     ultimo = None
     for i, modelo in enumerate(MODELOS):
         try:
-            return _llamar_modelo(modelo, sistema, contexto, temperatura)
+            return _llamar_modelo(modelo, sistema, contexto, temperatura, adjuntos)
         except GeminiError as e:
             ultimo = e
             if e.kind == "config" and "falta GEMINI_API_KEY" in str(e):
@@ -129,13 +132,13 @@ def _llamar(sistema, contexto, temperatura):
     raise ultimo
 
 
-def _llamar_modelo(MODELO, sistema, contexto, temperatura):
+def _llamar_modelo(MODELO, sistema, contexto, temperatura, adjuntos=None):
     """Una llamada HTTP a UN modelo, con un reintento ante fallos transitorios."""
     if not API_KEY:
         raise GeminiError("config", "falta GEMINI_API_KEY en el archivo .env")
     cuerpo = {
         "systemInstruction": {"parts": [{"text": sistema}]},
-        "contents": [{"role": "user", "parts": [{"text": contexto}]}],
+        "contents": [{"role": "user", "parts": [{"text": contexto}] + list(adjuntos or [])}],
         "generationConfig": {"temperature": temperatura, "responseMimeType": "application/json"},
     }
     r = None
@@ -231,7 +234,8 @@ Reglas:
 8. "pregunta": solo por lo indispensable (quién hace la tarea, o la fecha/hora, el cliente o su teléfono en recordatorios y citas; {sujeto} y servicio en citas). No preguntes por detalles menores. Junta varias dudas en una sola pregunta.
 11. "vence" es el PLAZO de la tarea en formato YYYY-MM-DD HH:MM (hora de Lima), calculado con la fecha y hora actual: "para las 5" o "a las 5" = hoy a las 17:00 (si ya pasó hoy, mañana), "mañana antes de las 10" = mañana 10:00, "en 2 minutos" = ahora + 2 minutos. Pon "vence" SOLO si el dueño dio una hora o un plazo. Si dijo un rango ("de 8 a 12") pon la hora final. Si dijo "ahora" o no dio ninguna hora, null. NUNCA inventes una hora. "horario" sigue siendo el texto tal como lo dijo.
 10. TAREA o CITA: si el mensaje nombra a alguien de la lista de trabajadores como quien hace algo ("mafer baña a firulais", "ashly recoge al perro") es una TAREA para esa persona, aunque mencione una mascota o un paciente. Solo es "cita" cuando se pide agendar o reservar un horario PARA UN CLIENTE ("agenda cita para pedro", "reserva a luna el viernes"), y el responsable no es de la lista de trabajadores.
-9. Si el dueño dice "yo", "a mí" o "me lo asigno", el responsable es el nombre que aparece en "Dueño que escribe", pero SOLO si ese nombre está en la lista de trabajadores; si no está, deja el responsable en null y pregunta."""
+9. Si el dueño dice "yo", "a mí" o "me lo asigno", el responsable es el nombre que aparece en "Dueño que escribe", pero SOLO si ese nombre está en la lista de trabajadores; si no está, deja el responsable en null y pregunta.
+12. VOZ: el dueño también puede hablarte con notas de voz; ya te llegan transcritas como texto. NUNCA digas que solo puedes procesar texto. Si pregunta si puedes recibir o entender audios o notas de voz, responde que sí: que puede hablarte y le muestras lo que entendiste."""
 
 
 _CAMPOS = {
@@ -329,6 +333,79 @@ def interpretar_dueno(mensaje, trabajadores, clientes, historial, propuesta, neg
         "pregunta": _limpiar(r.get("pregunta")),
         "respuesta": _limpiar(r.get("respuesta")),
     }
+
+
+SISTEMA_TRABAJADOR = """Eres Pati, la asistente de {rubro_texto} en Perú. Un TRABAJADOR te escribe por WhatsApp (jerga peruana,
+frases cortas, faltas de ortografía). Debes entender qué quiere hacer con SUS tareas abiertas. Tú NO ejecutas nada: el sistema lo hace.
+
+Responde SOLO con este JSON:
+{"accion":"completar|problema|mas_tiempo|ver_tareas|charla|dueno",
+ "tareas":[números de la lista de tareas a las que se refiere, o []],
+ "plazo":"texto del nuevo plazo tal como lo dijo (ej. 'en 20 minutos', '6pm') o null",
+ "detalle":"qué problema tiene, con sus palabras, o null",
+ "respuesta":"una frase muy corta en español, o null"}
+
+Reglas:
+1. "completar": dice que ya terminó/hizo algo ("ya limpié el quirófano", "listo lo de Firulais", "terminé las dos"). "tareas" = las que mencionó; si dice todas, todas; si no precisa y tiene varias, [].
+2. "problema": no puede hacerlo, falta algo o hubo un inconveniente ("no hay guantes", "se cayó el sistema"). Pon en "detalle" lo que contó. Si no dice cuál tarea y tiene varias, "tareas": [].
+3. "mas_tiempo": pide más tiempo o dice cuánto se demora ("me demoro 20 min", "lo termino a las 6"). Copia el plazo en "plazo".
+4. "ver_tareas": pregunta qué tiene pendiente o cuánto le queda.
+5. "charla": saludo, gracias, o una pregunta general que puedes responder sin inventar. Pon en "respuesta" 1 frase corta y amable. NUNCA inventes datos del negocio (precios, horarios, indicaciones, nombres).
+6. "dueno": pide algo que solo el dueño decide (permiso, reasignar, cambiar la tarea, un insumo, una duda del trabajo) o no lo entiendes. No inventes la respuesta.
+7. NUNCA marques como completada una tarea que el trabajador no dijo haber terminado.
+8. "tareas" son SOLO números de la lista que se te da."""
+
+
+def interpretar_trabajador(mensaje, nombre, tareas, historial=None, negocio=None):
+    """Entiende el mensaje libre de un trabajador. `tareas`: [{"n": 1, "actividad": ..., "vence": ...}].
+
+    Devuelve {"accion", "tareas": [n...], "plazo", "detalle", "respuesta"}. Lanza GeminiError si falla.
+    """
+    if negocio is None:
+        import negocio as _neg  # import tardío: ia.py no depende del negocio salvo aquí
+        negocio = _neg.PERFILES["veterinaria"]
+    sistema = SISTEMA_TRABAJADOR.replace("{rubro_texto}", negocio["rubro_texto"])
+    lista = "\n".join(f"{t['n']}. {t['actividad']}" + (f" (vence {t['vence']})" if t.get("vence") else "") for t in tareas) or "(ninguna)"
+    partes = [f"Fecha y hora actual en Lima: {_ahora()}", f"Trabajador: {nombre}", f"Sus tareas abiertas:\n{lista}"]
+    if historial:
+        partes.append("Conversación reciente:\n" + "\n".join(
+            f"{'Trabajador' if h['rol'] == 'usuario' else 'Pati'}: {h['texto'][:200]}" for h in historial))
+    partes.append(f"Mensaje actual del trabajador: {mensaje}")
+    r = _llamar(sistema, "\n".join(partes), 0.2)
+    accion = r.get("accion")
+    if accion not in ("completar", "problema", "mas_tiempo", "ver_tareas", "charla", "dueno"):
+        raise GeminiError("respuesta", f"accion inválida: {accion!r}")
+    validos = {t["n"] for t in tareas}
+    nums = []
+    for x in (r.get("tareas") or []):
+        try:
+            if int(x) in validos and int(x) not in nums:
+                nums.append(int(x))
+        except (TypeError, ValueError):
+            continue
+    return {"accion": accion, "tareas": nums, "plazo": _limpiar(r.get("plazo")),
+            "detalle": _limpiar(r.get("detalle")), "respuesta": _limpiar(r.get("respuesta"))}
+
+
+SISTEMA_TRANSCRIPCION = (
+    "Eres un transcriptor. Transcribe literalmente lo que se dice en el audio, en español de Perú, sin agregar, "
+    "corregir ni inventar nada. Nombres de personas del equipo que pueden mencionarse: {nombres}. "
+    'Responde SOLO un JSON: {{"texto": "<lo que se dijo>"}}. Si no hay voz o no se entiende nada, usa "texto": "".'
+)
+
+
+def transcribir_audio(datos, mime, nombres=()):
+    """Convierte una nota de voz (bytes) en texto con Gemini. Devuelve "" si no se entendió nada.
+
+    `nombres`: nombres del equipo, para que Gemini los escriba bien. Lanza GeminiError si falla.
+    """
+    import base64
+
+    mime = (mime or "audio/ogg").split(";")[0].strip() or "audio/ogg"  # "audio/ogg; codecs=opus" -> "audio/ogg"
+    parte = {"inlineData": {"mimeType": mime, "data": base64.b64encode(datos).decode("ascii")}}
+    r = _llamar(SISTEMA_TRANSCRIPCION.format(nombres=", ".join(nombres) or "(ninguno)"), "Transcribe este audio.", 0.0, [parte])
+    texto = r.get("texto")
+    return texto.strip() if isinstance(texto, str) else ""
 
 
 if __name__ == "__main__":

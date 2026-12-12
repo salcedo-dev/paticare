@@ -40,7 +40,8 @@ def init():
                 lid TEXT,
                 nombre TEXT NOT NULL,
                 rol TEXT NOT NULL CHECK(rol IN ('maestro','trabajador','cliente')),
-                extras TEXT NOT NULL DEFAULT ''  -- roles adicionales separados por coma: atencion, trabajador
+                extras TEXT NOT NULL DEFAULT '',  -- roles adicionales separados por coma: atencion, trabajador
+                grupo TEXT NOT NULL DEFAULT ''    -- '' = equipo real; 'demo' = equipo de prueba (jurado), aislado del real
             );
             CREATE TABLE IF NOT EXISTS tareas(
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -164,6 +165,18 @@ def init():
                 llamadas INTEGER NOT NULL DEFAULT 0,
                 PRIMARY KEY(dia, modelo)
             );
+            -- Registro del equipo de prueba: alguien escribe "probar", da su nombre y rol y entra con un código breve
+            CREATE TABLE IF NOT EXISTS solicitudes_registro(
+                telefono TEXT PRIMARY KEY,
+                lid TEXT,
+                nombre TEXT,
+                rol TEXT,
+                paso TEXT NOT NULL DEFAULT 'nombre',   -- nombre | rol | codigo
+                codigo TEXT,
+                intentos INTEGER NOT NULL DEFAULT 0,
+                bloqueado_hasta TEXT,
+                creado_en TEXT NOT NULL DEFAULT (datetime('now','localtime'))
+            );
             -- Avisos de Pati a una persona, puestos desde fuera (p. ej. el centro operacional): el programa los envía solo
             CREATE TABLE IF NOT EXISTS avisos_pendientes(
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -177,6 +190,8 @@ def init():
         # Migraciones para bases creadas antes de estas columnas
         if "extras" not in {r["name"] for r in c.execute("PRAGMA table_info(personas)")}:
             c.execute("ALTER TABLE personas ADD COLUMN extras TEXT NOT NULL DEFAULT ''")
+        if "grupo" not in {r["name"] for r in c.execute("PRAGMA table_info(personas)")}:
+            c.execute("ALTER TABLE personas ADD COLUMN grupo TEXT NOT NULL DEFAULT ''")
         if "linea" not in {r["name"] for r in c.execute("PRAGMA table_info(mensajes)")}:
             c.execute("ALTER TABLE mensajes ADD COLUMN linea TEXT NOT NULL DEFAULT 'central'")
         cols_tareas = {r["name"] for r in c.execute("PRAGMA table_info(tareas)")}
@@ -232,29 +247,55 @@ def persona_por_pk(persona_id):
 
 _TIENE = "(',' || extras || ',') LIKE ?"
 
+# Cada persona pertenece a un grupo: '' (equipo real) o 'demo' (equipo de prueba del jurado). Quien actúa solo ve
+# y toca a su propio grupo. La lógica entra al grupo de la persona que escribe; los trabajos automáticos, al de cada tarea.
+_GRUPO = contextvars.ContextVar("pati_grupo", default="")
+
+
+def grupo_actual():
+    return _GRUPO.get()
+
+
+def grupo_de(persona):
+    try:
+        return persona["grupo"] or ""
+    except (KeyError, IndexError, TypeError):
+        return ""
+
+
+@contextlib.contextmanager
+def en_grupo(grupo):
+    token = _GRUPO.set(grupo or "")
+    try:
+        yield
+    finally:
+        _GRUPO.reset(token)
+
 
 def trabajadores():
     with conn() as c:
-        return c.execute("SELECT * FROM personas WHERE rol='trabajador'").fetchall()
+        return c.execute("SELECT * FROM personas WHERE rol='trabajador' AND grupo=?", (grupo_actual(),)).fetchall()
 
 
 def asignables():
     """Quienes pueden recibir tareas: los trabajadores y quien tenga el rol adicional "trabajador" (ej. el dueño)."""
     with conn() as c:
         return c.execute(
-            f"SELECT * FROM personas WHERE rol='trabajador' OR {_TIENE} ORDER BY id", ("%,trabajador,%",)
+            f"SELECT * FROM personas WHERE (rol='trabajador' OR {_TIENE}) AND grupo=? ORDER BY id",
+            ("%,trabajador,%", grupo_actual()),
         ).fetchall()
 
 
 def personas_con_extra(extra):
     """Personas con un rol adicional, por ejemplo "atencion" (quien atiende a los clientes)."""
     with conn() as c:
-        return c.execute(f"SELECT * FROM personas WHERE {_TIENE} ORDER BY id", (f"%,{extra},%",)).fetchall()
+        return c.execute(f"SELECT * FROM personas WHERE {_TIENE} AND grupo=? ORDER BY id",
+                         (f"%,{extra},%", grupo_actual())).fetchall()
 
 
 def duenos():
     with conn() as c:
-        return c.execute("SELECT * FROM personas WHERE rol='maestro'").fetchall()
+        return c.execute("SELECT * FROM personas WHERE rol='maestro' AND grupo=?", (grupo_actual(),)).fetchall()
 
 
 def actualizar_nombre(persona_id, nombre):
@@ -296,6 +337,157 @@ def persona_por_nombre(nombre):
             "SELECT * FROM personas WHERE lower(nombre)=lower(?) AND rol='cliente'",
             (nombre,),
         ).fetchone()
+
+
+# ── Registro del equipo de prueba (jurado) ───────────────────────────────────
+
+GRUPO_DEMO = "demo"
+VIGENCIA_SOLICITUD_H = 2
+
+
+def solicitud_de(telefono):
+    """La solicitud de registro de ese número (None si no hay o si ya venció)."""
+    with conn() as c:
+        c.execute("DELETE FROM solicitudes_registro WHERE creado_en < datetime('now','localtime',?) "
+                  "AND (bloqueado_hasta IS NULL OR bloqueado_hasta < datetime('now','localtime'))",
+                  (f"-{VIGENCIA_SOLICITUD_H} hours",))
+        return c.execute("SELECT * FROM solicitudes_registro WHERE telefono=?", (telefono,)).fetchone()
+
+
+def lid_de_solicitud(telefono):
+    with conn() as c:
+        fila = c.execute("SELECT lid FROM solicitudes_registro WHERE telefono=?", (telefono,)).fetchone()
+    return fila["lid"] if fila else None
+
+
+def crear_solicitud(telefono, lid):
+    with conn() as c:
+        c.execute("INSERT OR REPLACE INTO solicitudes_registro(telefono, lid, paso) VALUES(?,?, 'nombre')", (telefono, lid))
+
+
+def actualizar_solicitud(telefono, **campos):
+    claves = {"nombre", "rol", "paso", "codigo", "intentos", "bloqueado_hasta"}
+    if not campos or not set(campos) <= claves:
+        raise ValueError("campos no válidos")
+    with conn() as c:
+        c.execute(f"UPDATE solicitudes_registro SET {', '.join(k + '=?' for k in campos)} WHERE telefono=?",
+                  (*campos.values(), telefono))
+
+
+def borrar_solicitud(telefono):
+    with conn() as c:
+        c.execute("DELETE FROM solicitudes_registro WHERE telefono=?", (telefono,))
+
+
+def solicitudes_con_codigo():
+    """Las que ya dieron nombre y rol y esperan aprobación o su código."""
+    with conn() as c:
+        return c.execute("SELECT * FROM solicitudes_registro WHERE paso='codigo' ORDER BY creado_en").fetchall()
+
+
+def solicitudes_abiertas():
+    with conn() as c:
+        return c.execute("SELECT COUNT(*) FROM solicitudes_registro").fetchone()[0]
+
+
+def codigo_en_uso(codigo):
+    with conn() as c:
+        return c.execute("SELECT 1 FROM solicitudes_registro WHERE codigo=?", (codigo,)).fetchone() is not None
+
+
+def nombre_ocupado(nombre):
+    with conn() as c:
+        return c.execute("SELECT 1 FROM personas WHERE lower(nombre)=lower(?)", (nombre,)).fetchone() is not None
+
+
+def es_demo(grupo):
+    return grupo == GRUPO_DEMO or (grupo or "").startswith(GRUPO_DEMO + "-")
+
+
+def codigo_de_grupo(grupo):
+    """«demo-4821» → «4821». None si no es un equipo de prueba con código."""
+    return grupo.split("-", 1)[1] if (grupo or "").startswith(GRUPO_DEMO + "-") else None
+
+
+def nuevo_codigo_equipo():
+    """Código de 4 dígitos para un equipo de prueba nuevo (no repetido)."""
+    import secrets
+    with conn() as c:
+        usados = {r["grupo"] for r in c.execute("SELECT DISTINCT grupo FROM personas WHERE grupo LIKE 'demo-%'")}
+    while True:
+        codigo = f"{secrets.randbelow(10000):04d}"
+        if f"{GRUPO_DEMO}-{codigo}" not in usados:
+            return codigo
+
+
+def dueno_de_equipo(codigo):
+    """El dueño del equipo de prueba con ese código (None si no existe)."""
+    with conn() as c:
+        return c.execute("SELECT * FROM personas WHERE rol='maestro' AND grupo=?", (f"{GRUPO_DEMO}-{codigo}",)).fetchone()
+
+
+def registrar_demo(telefono, lid, nombre, rol, grupo=None):
+    """Da de alta (o reactiva) a alguien del jurado en un equipo de prueba. Nunca toca a una persona del equipo real.
+    Un dueño nuevo arma su propio equipo (código nuevo); un empleado entra al equipo que se le indique (`grupo`)."""
+    if rol not in ("maestro", "trabajador"):
+        raise ValueError("rol no válido")
+    if grupo is None:
+        if rol != "maestro":
+            raise ValueError("un empleado necesita el equipo al que entra")
+        grupo = f"{GRUPO_DEMO}-{nuevo_codigo_equipo()}"
+    with conn() as c:
+        previa = c.execute("SELECT * FROM personas WHERE telefono=?", (telefono,)).fetchone()
+        if previa is None:
+            c.execute("INSERT INTO personas(telefono, lid, nombre, rol, extras, grupo) VALUES(?,?,?,?,?,?)",
+                      (telefono, lid, nombre, rol, "", grupo))
+        elif previa["rol"] == "cliente":  # alguien retirado o que escribió antes vuelve a probar
+            c.execute("UPDATE personas SET nombre=?, rol=?, extras='', grupo=?, lid=COALESCE(?, lid) WHERE telefono=?",
+                      (nombre, rol, grupo, lid, telefono))
+        else:
+            return None  # ya es del equipo real o de prueba: no se toca
+        c.execute("DELETE FROM solicitudes_registro WHERE telefono=?", (telefono,))
+        return c.execute("SELECT * FROM personas WHERE telefono=?", (telefono,)).fetchone()
+
+
+def nombre_en_grupo(nombre, grupo):
+    """¿Ya hay alguien del equipo (dueño o trabajador) con ese nombre en ese grupo?"""
+    with conn() as c:
+        return c.execute("SELECT 1 FROM personas WHERE lower(nombre)=lower(?) AND grupo=? AND rol IN ('maestro','trabajador')",
+                         (nombre, grupo)).fetchone() is not None
+
+
+def agregar_miembro(telefono, nombre, rol, grupo=""):
+    """Un dueño suma a alguien a su equipo (mismo grupo que él). None si ese número ya es del equipo."""
+    if rol not in ("maestro", "trabajador"):
+        raise ValueError("rol no válido")
+    with conn() as c:
+        previa = c.execute("SELECT * FROM personas WHERE telefono=? OR lid=?", (telefono, telefono)).fetchone()
+        if previa is None:
+            c.execute("INSERT INTO personas(telefono, nombre, rol, extras, grupo) VALUES(?,?,?,?,?)",
+                      (telefono, nombre, rol, "", grupo))
+        elif previa["rol"] == "cliente":  # un cliente o alguien retirado pasa a ser del equipo
+            c.execute("UPDATE personas SET nombre=?, rol=?, extras='', grupo=? WHERE id=?", (nombre, rol, grupo, previa["id"]))
+        elif es_demo(previa["grupo"]) and es_demo(grupo) and previa["grupo"] != grupo:
+            # alguien de OTRO equipo de prueba (un jurado que vuelve a probar): se muda a este; sus tareas viejas se cancelan
+            c.execute("UPDATE tareas SET estado='cancelada' WHERE responsable_id=? AND estado NOT IN ('completada','cancelada')",
+                      (previa["id"],))
+            c.execute("UPDATE personas SET nombre=?, rol=?, extras='', grupo=? WHERE id=?", (nombre, rol, grupo, previa["id"]))
+        else:
+            return None
+        return c.execute("SELECT * FROM personas WHERE telefono=?", (telefono,)).fetchone()
+
+
+def retirar_demo():
+    """Termina la prueba: cancela las tareas abiertas del equipo de prueba y deja a todos como clientes (se conserva el historial)."""
+    with conn() as c:
+        ids = [r["id"] for r in c.execute("SELECT id FROM personas WHERE grupo=? OR grupo LIKE 'demo-%'", (GRUPO_DEMO,))]
+        if ids:
+            marcas = ",".join("?" * len(ids))
+            c.execute(f"UPDATE tareas SET estado='cancelada' WHERE responsable_id IN ({marcas}) "
+                      "AND estado NOT IN ('completada','cancelada')", ids)
+            c.execute(f"UPDATE personas SET rol='cliente', extras='', grupo='' WHERE id IN ({marcas})", ids)
+        c.execute("DELETE FROM solicitudes_registro")
+        return len(ids)
 
 
 # ── Estado de conversación, historial y deduplicación ────────────────────────
@@ -398,8 +590,8 @@ def confirmar_propuesta(dueno_id):
             for t in datos["tareas"]:
                 w = c.execute(
                     f"SELECT id, nombre, telefono FROM personas WHERE lower(nombre)=lower(?) "
-                    f"AND (rol='trabajador' OR {_TIENE})",
-                    (t["responsable"], "%,trabajador,%"),
+                    f"AND (rol='trabajador' OR {_TIENE}) AND grupo=?",
+                    (t["responsable"], "%,trabajador,%", grupo_actual()),
                 ).fetchone()
                 if w is None:
                     raise ValueError(f"responsable no registrado: {t['responsable']}")
@@ -527,7 +719,8 @@ def resumen_diario():
     """Estado de las tareas de hoy por trabajador."""
     with conn() as c:
         trabajadores_rows = c.execute(
-            f"SELECT id, nombre FROM personas WHERE rol='trabajador' OR {_TIENE} ORDER BY id", ("%,trabajador,%",)
+            f"SELECT id, nombre FROM personas WHERE (rol='trabajador' OR {_TIENE}) AND grupo=? ORDER BY id",
+            ("%,trabajador,%", grupo_actual())
         ).fetchall()
         resultado = []
         for w in trabajadores_rows:
@@ -553,7 +746,8 @@ def tareas_con_plazo():
     """Tareas pendientes (sin incidencia) que tienen plazo, con los datos de su responsable, para el seguimiento."""
     with conn() as c:
         return c.execute(
-            """SELECT t.*, p.nombre AS resp_nombre, p.telefono AS resp_telefono, p.id AS resp_id, p.rol AS resp_rol
+            """SELECT t.*, p.nombre AS resp_nombre, p.telefono AS resp_telefono, p.id AS resp_id, p.rol AS resp_rol,
+                      p.grupo AS resp_grupo
                FROM tareas t JOIN personas p ON p.id=t.responsable_id
                WHERE t.vence_en IS NOT NULL AND t.estado='pendiente' ORDER BY t.vence_en, t.id"""
         ).fetchall()
@@ -643,7 +837,8 @@ def tareas_abiertas_de_todos():
         return c.execute(
             """SELECT t.*, p.nombre AS resp_nombre, p.telefono AS resp_telefono, p.rol AS resp_rol
                FROM tareas t JOIN personas p ON p.id=t.responsable_id
-               WHERE t.estado NOT IN ('completada','cancelada') ORDER BY p.id, t.id""").fetchall()
+               WHERE t.estado NOT IN ('completada','cancelada') AND p.grupo=? ORDER BY p.id, t.id""",
+            (grupo_actual(),)).fetchall()
 
 
 def resolver_incidencia(tarea_id):
@@ -664,13 +859,13 @@ def estado_tareas(persona_id=None):
                       (SELECT e.detalle FROM eventos e WHERE e.tarea_id=t.id AND e.tipo='incidencia'
                        ORDER BY e.id DESC LIMIT 1) AS incidencia
                FROM tareas t JOIN personas p ON p.id=t.responsable_id
-               WHERE t.estado != 'cancelada'
+               WHERE t.estado != 'cancelada' AND p.grupo=?
                  AND (date(t.creada_en)=date('now','localtime')
                       OR date(t.completada_en)=date('now','localtime')
                       OR t.estado != 'completada')
                  AND (? IS NULL OR t.responsable_id=?)
                ORDER BY p.id, t.id""",
-            (persona_id, persona_id),
+            (grupo_actual(), persona_id, persona_id),
         ).fetchall()
 
 

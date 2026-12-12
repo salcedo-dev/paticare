@@ -94,10 +94,13 @@ def config():
         "avisar_citas": datos.get("avisar_citas", True) is not False,
         "horario": datos.get("horario") or None,
         "atender_desconocidos": datos.get("atender_desconocidos", True) is not False,
+        # Modo registro del jurado: quien escribe «probar» a la línea central puede entrar a un equipo de prueba (apagado por defecto)
+        "registro_demo": datos.get("registro_demo", False) is True,
         "ignorar": [str(x) for x in ignorar] if isinstance(ignorar, list) else [],
         # Avisar al dueño apenas alguien completa una tarea (por defecto sí)
         "avisar_completadas": datos.get("avisar_completadas", True) is not False,
         "botones": datos.get("botones", True) is not False,  # botones de WhatsApp en los avisos al equipo
+        "botones_equipo": datos.get("botones_equipo", True) is not False,  # False: lo que se envía al equipo va en texto simple
         # Encuestas al equipo: cuántos minutos esperar antes de recordarle UNA vez a quien no votó (0 = no recordar)
         "encuestas": {"recordar_min": _entero(enc.get("recordar_min"), 30, 0, 1440)},
         # Check-in diario ("¿cómo va tu día?") al equipo, de lunes a sábado a esa hora; apagado si no se configura

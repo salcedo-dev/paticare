@@ -92,7 +92,7 @@ Diagramas (comercial, flujo del agente y arquitectura): `docs/diagramas/`.
 
 ## 10. Cómo trabajar en este repo
 - **Stack fijo:** Python 3.11 (`venv\Scripts\python.exe`), neonize 0.5.2, Gemini por REST/httpx, SQLite, APScheduler, zona America/Lima. No cambiar la tecnología.
-- **Pruebas** (≈640, sin WhatsApp ni Gemini; usan SQLite temporal y una salida/IA falsas):
+- **Pruebas** (808 al 12/12/2026, sin WhatsApp ni Gemini; usan SQLite temporal y una salida/IA falsas):
   ```
   venv\Scripts\python.exe -m unittest discover
   ```
@@ -104,6 +104,9 @@ Diagramas (comercial, flujo del agente y arquitectura): `docs/diagramas/`.
 - Los edits con `\` o regex se hacen con la herramienta de edición (los heredocs de bash en Windows colapsan `\\`).
 
 ## 11. Estado y pendientes
+- **Última actualización: 12 de diciembre de 2026.** El proyecto cerró su etapa académica: 2.º puesto en el concurso de emprendimiento del curso; el equipo no continúa el desarrollo.
+- **Funciones agregadas para el concurso** (detalle en `README.md`, sección «Todo lo que Pati puede hacer hoy»): notas de voz (`ia.transcribir_audio`, solo línea central, ≤ 2 min); modo registro de prueba (`registro.py`, con `registro_demo: true`; dueño de prueba aprobado por el admin con código de 4 dígitos, empleados con código de equipo); equipos aislados por `personas.grupo` (`db.grupo_actual()`, `db.en_grupo()`, decorador `logica._en_su_grupo`); inducción guiada y bienvenida con botones (`onboarding.py`); altas por chat (`altas.py`); stickers (`stickers/`, `main.enviar_sticker`); extra `admin` en `tambien`; pedido de borrar datos avisa al admin; `_jid` prefiere el LID; `ReceiptEv` registra `[RECIBO]`.
+- **Línea corporativa (clientes):** implementada y con tests, pero no se usó en vivo en el concurso.
 - **Hecho:** agente de equipo completo (tareas, seguimiento, botones, encuestas con detalle de problema, selectores, comandos, control del dueño, varios dueños), línea de clientes con citas, operación confiable, cola de avisos.
 - **Piloto:** con una veterinaria real, del 19/10 al 01/11/2026; meta de la semana: **70 % de tareas respondidas a tiempo**.
 - **Sin verificar en vivo:** selectores del trabajador con varias tareas, `.cancelar .nombre`, ajuste «sin X» sobre propuesta pendiente, el rol de varios dueños en uso real.
